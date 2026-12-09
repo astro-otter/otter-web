@@ -10,6 +10,7 @@ import time
 from requests.exceptions import RequestException
 
 from astropy.time import Time
+import astropy.units as u
 
 from dustmaps.sfd import SFDWebQuery
 
@@ -17,7 +18,7 @@ from ..theme import frame
 from ..config import WEB_BASE_URL
 from .search_util import db
 
-from otter.exceptions import FailedQueryError
+from otter.exceptions import FailedQueryError, OtterLimitationError
 
 from plotly import graph_objects as go
 import matplotlib as mpl
@@ -581,6 +582,180 @@ def _load_phot(transient, obs_types, label_map):
         
     return allphot, phot_types
 
+def _load_blackbody(transient):
+    """
+    Load the UV/optical photometry in F_lambda and fit a blackbody to every epoch
+    that has both UV and optical data.
+
+    Runs in a background thread (via run.io_bound). Returns a dict with the
+    photometry used, the fit results, the redshift and d_L (cm), or None if no
+    fit is possible (no redshift, no UV/optical data, no usable epochs, or an
+    otter version without blackbody fitting).
+    """
+    try:
+        from otter.io.blackbody import fit_blackbody_epochs
+    except ImportError:
+        logger.warning("This otter version has no blackbody module; skipping fits.")
+        return None
+
+    try:
+        d_l = transient.get_luminosity_distance()
+        if d_l is None:
+            return None
+        z = transient.get_redshift()
+        d_l_cm = d_l.to(u.cm).value
+
+        phot = transient.clean_photometry(
+            flux_unit="erg/(s cm2 AA)",
+            wave_unit="AA",
+            date_unit="mjd",
+            obs_type="uvoir",
+        )
+        phot = phot[~phot.upperlimit.astype(bool)]
+
+        res = fit_blackbody_epochs(phot, z=z, d_l=d_l_cm)
+    except (FailedQueryError, OtterLimitationError, KeyError) as exc:
+        logger.info(f"No blackbody fit for {transient.default_name}: {exc}")
+        return None
+    except Exception as exc:
+        # never let the fit break the rest of the page
+        logger.error(f"Blackbody fit failed: {exc}", exc_info=True)
+        return None
+
+    if len(res) == 0:
+        return None
+
+    return {"phot": phot, "res": res, "z": z, "d_l": d_l_cm}
+
+
+def _bb_reference_mjd(phot, meta):
+    """Same phase zero-point as plot_sed: discovery date, else the first point."""
+    disc_date = meta.get_discovery_date()
+    if disc_date is None:
+        return phot.converted_date.astype(float).min()
+    return disc_date.mjd
+
+
+def plot_blackbody(bb, plot, meta):
+    """
+    Plot each epoch's rest-frame L_lambda with its best-fit blackbody.
+    Points and curve for an epoch share a colour and a legend entry.
+    """
+    from otter.io.blackbody import blackbody_lambda
+
+    try:
+        plot.figure.data = []
+        plot.update()
+        fig = plot.figure
+
+        phot, res, z, d_l = bb["phot"], bb["res"], bb["z"], bb["d_l"]
+        t0 = _bb_reference_mjd(phot, meta)
+        lum_factor = 4 * np.pi * d_l**2 * (1 + z)
+
+        cmap = mpl.colormaps["jet"]
+        colors = cmap(np.linspace(0, 1, max(len(res), 2)))
+
+        for i, (_, row) in enumerate(res.iterrows()):
+            color = mpl.colors.to_hex(colors[i])
+            phase = row["date"] - t0
+            group = f"epoch{i}"
+            name = f"{phase:.0f} d, T = {row['T']:.0f} K"
+
+            ep = phot[
+                (phot.converted_date >= row["date_min"])
+                & (phot.converted_date <= row["date_max"])
+            ]
+            wave_rest = ep.converted_wave.astype(float).values / (1 + z)  # A
+            L_lam = ep.converted_flux.astype(float).values * lum_factor
+
+            fig.add_scatter(
+                x=wave_rest / 10,  # nm, like the rest of the site
+                y=L_lam,
+                mode="markers",
+                marker=dict(
+                    color=color,
+                    symbol=ep.apply(_derive_marker, axis=1),
+                    size=9,
+                ),
+                name=name,
+                legendgroup=group,
+                customdata=ep.filter_name,
+                hovertemplate="%{customdata}<br>%{x:.0f} nm<br>%{y:.3g}<extra></extra>",
+            )
+
+            grid = np.geomspace(wave_rest.min() * 0.7, wave_rest.max() * 1.3, 200)
+            fig.add_scatter(
+                x=grid / 10,
+                y=blackbody_lambda(grid, *row["popt"]),
+                mode="lines",
+                line=dict(color=color),
+                name=name,
+                legendgroup=group,
+                showlegend=False,
+                hoverinfo="skip",
+            )
+
+        exp_form = "power"
+        fig.update_layout(
+            dict(
+                xaxis=dict(
+                    title="Rest Wavelength [nm]", type="log", exponentformat=exp_form
+                ),
+                yaxis=dict(
+                    title="L<sub>λ</sub> [erg s<sup>-1</sup> Å<sup>-1</sup>]",
+                    type="log",
+                    exponentformat=exp_form,
+                ),
+                legend_title_text="Time Since Discovery",
+            ),
+            autosize=False,
+        )
+
+        plot.figure = fig
+        plot.update()
+        logger.info("Successfully updated the blackbody plot!")
+    except Exception as e:
+        logger.error(f"Error in plot_blackbody: {e}", exc_info=True)
+
+
+def plot_blackbody_evolution(bb, plot, meta):
+    """Plot L, T and R from the blackbody fits against time since discovery."""
+    from plotly.subplots import make_subplots
+
+    try:
+        phot, res = bb["phot"], bb["res"]
+        phase = res["date"] - _bb_reference_mjd(phot, meta)
+
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04)
+        panels = [
+            ("L", "L<sub>bol</sub> [erg s<sup>-1</sup>]", "log"),
+            ("T", "T [K]", "linear"),
+            ("R", "R [cm]", "log"),
+        ]
+        for i, (col, label, scale) in enumerate(panels, start=1):
+            fig.add_scatter(
+                x=phase,
+                y=res[col],
+                mode="markers",
+                marker=dict(size=8),
+                customdata=res["filters"],
+                hovertemplate="%{x:.0f} d<br>%{y:.3g}<br>%{customdata}<extra></extra>",
+                showlegend=False,
+                row=i,
+                col=1,
+            )
+            fig.update_yaxes(
+                title_text=label, type=scale, exponentformat="power", row=i, col=1
+            )
+        fig.update_xaxes(title_text="Time Since Discovery [days]", row=3, col=1)
+        fig.update_layout(height=650, margin=dict(t=20))
+
+        plot.figure = fig
+        plot.update()
+    except Exception as e:
+        logger.error(f"Error in plot_blackbody_evolution: {e}", exc_info=True)
+
+
 async def _add_aladin_viewer(dataset, aladin_container, fov_deg):
     try:
         await asyncio.sleep(10.0)  # Give Plotly time to render first
@@ -701,6 +876,13 @@ async def transient_subpage(transient_default_name:str):
             _load_phot, dataset, obs_types, label_map
         )
     logger.info(f"Loading the photometry took {time.time()-start}s")
+
+    bb = None
+    if "uvoir" in obs_types and label_map["uvoir"] in phot_types:
+        start = time.time()
+        with suppress_logger(logger):
+            bb = await run.io_bound(_load_blackbody, dataset)
+        logger.info(f"Blackbody fitting took {time.time()-start}s")
 
     hasphot = len(phot_types) > 0
 
@@ -882,6 +1064,31 @@ async def transient_subpage(transient_default_name:str):
                         sed_plot,
                         dataset
                     )
+
+                # Blackbody fits
+                with ui.column():
+                    ui.label("Blackbody Fits").classes("text-h6")
+
+                    if bb is None:
+                        ui.label(
+                            "No blackbody fit available. Fits need a redshift and "
+                            + "epochs with both UV and optical data."
+                        )
+                    else:
+                        bb_plot = ui.plotly(go.Figure())
+                        plot_blackbody(bb, bb_plot, dataset)
+
+                        bb_evo_plot = ui.plotly(go.Figure())
+                        plot_blackbody_evolution(bb, bb_evo_plot, dataset)
+
+                        ui.restructured_text('''
+                            Single-temperature blackbody fits to each epoch with
+                            both UV and optical/IR detections (corrected for Milky
+                            Way dust, not host dust). Shown in the rest frame,
+                            using the default redshift and Planck18. Points with
+                            open markers may not be host subtracted. Click a legend
+                            entry to show or hide an epoch.
+                        ''')
                     
             all_phot_refs = []
             all_phot_hrns = []
