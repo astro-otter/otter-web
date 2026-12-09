@@ -30,6 +30,10 @@ def main():
         args.on_air = os.environ.get("NICEGUI_ON_AIR_TOKEN", True)
 
     app.include_router(API_ROUTER)
+    ui.add_body_html(
+        """<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "cf3a94ec908f4431884ffe8779be7078"}'></script><!-- End Cloudflare Web Analytics -->""",
+        shared=True,
+    )
     ui.run(
         title = 'OTTER', # sets the title of the tab
         favicon = 'src/otter_web/static/logo.png',
