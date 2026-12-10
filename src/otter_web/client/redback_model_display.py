@@ -89,6 +89,7 @@ class RedbackPage:
         self.ref_mjd = None
         self.data = None
         self.bands = None
+        self.fit_excluded = set()  # bands left out of the fit
 
         self._pending = False
         self._worker = None
@@ -141,6 +142,7 @@ class RedbackPage:
                         self.controls = ui.row().classes("w-full items-center gap-4")
                         self.plot = ui.plotly({"data": [], "layout": {"height": 520}}).classes("w-full")
                         self.message = ui.label("").classes("text-caption text-grey-8")
+                        self.fit_controls = ui.row().classes("w-full items-center gap-2")
                         with ui.row().classes("items-center gap-2"):
                             self.fit_button = ui.button("Fit to data", icon="auto_graph", on_click=self.run_fit)
                             ui.button("Reset parameters", icon="restart_alt", on_click=self.reset_parameters).props("outline")
@@ -217,6 +219,7 @@ class RedbackPage:
         self._build_header()
         self._build_params(old_values)
         self._build_controls()
+        self._build_fit_controls()
         self.model_list.refresh()
         self._update_url()
         self.request_render()
@@ -299,9 +302,75 @@ class RedbackPage:
                     ui.number("± window (days)", value=self.window, min=0, format="%.3g",
                               on_change=lambda e: self._set("window", e.value)).props("dense").classes("w-32") \
                         .tooltip("OTTER points within this many days of the epoch are plotted and fit")
+                    epochs = ru.data_epochs(self._fit_pool())
+                    if epochs:
+                        options = {i: f"{e['epoch']:g} d ({e['n']} det.)" for i, e in enumerate(epochs)}
+                        current = next((i for i, e in enumerate(epochs)
+                                        if e["epoch"] == self.epoch and e["window"] == self.window), None)
+                        ui.select(options, value=current, label="Epochs with data",
+                                  on_change=lambda e, ep=epochs: self._jump_to_epoch(ep[e.value]) if e.value is not None else None) \
+                            .props("dense").classes("w-44") \
+                            .tooltip("Observing epochs with detections in the bands being fit")
             if self.data is not None:
                 ui.checkbox("upper limits", value=self.show_limits,
                             on_change=lambda e: self._set("show_limits", e.value))
+
+    def _build_fit_controls(self):
+        """Choose which bands the fit uses; only shown when data is loaded."""
+        self.fit_controls.clear()
+        if self.bands is None or not len(self.bands):
+            self.fit_count = None
+            return
+        det = self.bands[self.bands.n_det > 0]
+        self.fit_excluded &= set(det.band)
+        with self.fit_controls:
+            options = {r.band: f"{r.band} ({ru.OBS_TYPE_LABELS.get(r.obs_type, r.obs_type)})"
+                       for r in det.itertuples()}
+            ui.select(options, multiple=True, value=sorted(self.fit_excluded), label="Exclude from fit",
+                      on_change=lambda e: self._set_fit_excluded(e.value)) \
+                .props("dense use-chips clearable").classes("min-w-[16rem] max-w-[36rem]") \
+                .tooltip("Bands to leave out of 'Fit to data'. They stay on the plot, faded.")
+            obs_types = [o for o in ru.OBS_TYPE_LABELS if o in set(det.obs_type)]
+            if len(obs_types) > 1:
+                ui.label("Fit only:").classes("text-body2")
+                for o in obs_types:
+                    ui.button(ru.OBS_TYPE_LABELS[o],
+                              on_click=lambda o=o: self._set_fit_excluded(ru.bands_outside(det, {o}), rebuild=True)) \
+                        .props("dense outline size=sm")
+                ui.button("All", on_click=lambda: self._set_fit_excluded([], rebuild=True)).props("dense outline size=sm")
+            self.fit_count = ui.label("").classes("text-caption text-grey-8")
+        self._update_fit_count()
+
+    def _set_fit_excluded(self, bands, rebuild=False):
+        self.fit_excluded = set(bands or [])
+        if rebuild:
+            self._build_fit_controls()
+        if self.view == "sed":
+            # epochs with fittable data change; move off an epoch with none
+            snap = self._snapshot()
+            if snap is not None and not (~self._fit_data(snap).upperlimit).any():
+                self.epoch, self.window = self._default_epoch()
+            self._build_controls()
+        self.request_render()
+
+    def _jump_to_epoch(self, epoch):
+        self.epoch, self.window = epoch["epoch"], epoch["window"]
+        self._build_controls()
+        self.request_render()
+
+    def _fit_data(self, snap):
+        return ru.fit_selection(self.data, snap["view"], [b for b, _ in snap["bands"]],
+                                snap["epoch"], snap["window"], self.fit_excluded)
+
+    def _update_fit_count(self):
+        if getattr(self, "fit_count", None) is None or self.data is None:
+            return
+        snap = self._snapshot()
+        if snap is None:
+            return
+        n = int((~self._fit_data(snap).upperlimit).sum())
+        where = "in the plotted bands" if snap["view"] == "lightcurve" else "in the epoch window"
+        self.fit_count.set_text(f"{n} detections {where} will be fit.")
 
     def _set(self, attr, value):
         if value is None:
@@ -336,8 +405,19 @@ class RedbackPage:
                 return chosen
         return list(ru.default_frequencies(self.info))
 
+    def _fit_pool(self):
+        """Data the SED fit can use: not excluded, and (unless that leaves
+        nothing) in the model's own wavelength domain."""
+        df = self.data[~self.data.band.isin(self.fit_excluded)]
+        dom = df[df.obs_type.isin(ru.DOMAIN_OBS_TYPES[self.info.domain])]
+        return dom if (~dom.upperlimit).any() else df
+
     def _default_epoch(self):
         if self.data is not None and len(self.data):
+            epochs = ru.data_epochs(self._fit_pool())
+            if epochs:
+                best = max(epochs, key=lambda e: e["n"])
+                return best["epoch"], best["window"]
             det = self.data[~self.data.upperlimit]
             epoch = float(np.median(det.phase)) if len(det) else float(np.median(self.data.phase))
             return round(epoch, 1), max(1.0, round(0.1 * abs(epoch), 1))
@@ -383,6 +463,7 @@ class RedbackPage:
             self.ref_mjd = 0.0
         self.data = ru.prepare_data(phot, self.ref_mjd)
         self.bands = ru.summarize_bands(self.data)
+        self.fit_excluded = set()
 
         link = os.path.join(WEB_BASE_URL, "transient", self.transient_name)
         zs = f"z = {self.redshift:g}" if self.redshift is not None else "redshift unknown"
@@ -398,6 +479,7 @@ class RedbackPage:
         self.name_input.value = ""
         self.transient_name = self.redshift = self.discovery = self.ref_mjd = None
         self.data = self.bands = None
+        self.fit_excluded = set()
         self.transient_status.set_content("No OTTER data loaded.")
         self.select_model(self.info.name, keep_values=True)
 
@@ -418,6 +500,7 @@ class RedbackPage:
         """Re-plot soon. While a model evaluation is running, only the most
         recent request is kept, so dragging a slider never queues up work."""
         self._pending = True
+        self._update_fit_count()
         if self._worker is None or self._worker.done():
             self._worker = background_tasks.create(self._render_loop(), name="redback-render")
 
@@ -450,6 +533,7 @@ class RedbackPage:
             view=self.view, bands=bands, units=self.units, log_time=self.log_time,
             show_limits=self.show_limits, epoch=float(self.epoch or 0), window=float(self.window or 0),
             has_data=has_data, data=self.data if has_data else None,
+            fit_excluded=set(self.fit_excluded),
         )
         snap["xrange"] = self._xrange(snap)
         return snap
@@ -501,12 +585,14 @@ class RedbackPage:
         if df is not None:
             for band, grp in df.groupby("band", sort=False):
                 color = band_color.get(band, "#555555")
+                excluded = band in snap["fit_excluded"]
                 for is_limit, sub in grp.groupby("upperlimit"):
                     x = sub.phase if snap["view"] == "lightcurve" else sub.freq
                     y = ru.mjy_to_abmag(sub.flux) if mag else sub.flux
                     trace = dict(
-                        type="scatter", mode="markers", x=list(x), y=list(y), name=f"{band}",
-                        legendgroup=band, showlegend=not is_limit,
+                        type="scatter", mode="markers", x=list(x), y=list(y),
+                        name=f"{band} (not fit)" if excluded else f"{band}",
+                        legendgroup=band, showlegend=not is_limit, opacity=0.3 if excluded else 1.0,
                         marker=dict(color=color, size=8 if not is_limit else 9,
                                     symbol="triangle-down-open" if is_limit else "circle",
                                     line=dict(width=1, color="black") if not is_limit else dict(color=color)),
@@ -575,10 +661,7 @@ class RedbackPage:
             ui.notify("Load an OTTER transient with photometry first.", type="warning")
             return
         snap = self._snapshot()
-        if snap["view"] == "lightcurve":
-            data = self.data[self.data.band.isin([b for b, _ in snap["bands"]])]
-        else:
-            data = ru.sed_window(self.data, snap["epoch"], snap["window"])
+        data = self._fit_data(snap)
         locked = {n for n, cb in self.locks.items() if cb.value}
 
         self.fit_button.props("loading")
@@ -620,11 +703,12 @@ class RedbackPage:
             else:
                 unc = f"± {err:.2g}"
             rows.append(dict(parameter=labels.get(name, name), value=f"{value:.4g}", uncertainty=unc))
+        excl = f" (excluding {', '.join(sorted(self.fit_excluded))})" if self.fit_excluded else ""
         self.fit_box.clear()
         with self.fit_box:
             color = "text-positive" if result.converged else "text-warning"
             ui.label(
-                f"Best fit to {npoints} detections: χ²/dof = {result.chi2:.1f}/{result.dof} "
+                f"Best fit to {npoints} detections{excl}: χ²/dof = {result.chi2:.1f}/{result.dof} "
                 f"= {result.redchi2:.2f} ({result.message}, {result.nfev} model evaluations)."
             ).classes(f"text-body2 {color}")
             ui.label(
