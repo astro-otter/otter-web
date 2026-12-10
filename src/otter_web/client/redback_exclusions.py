@@ -149,13 +149,34 @@ SLOW_MODELS = {
     "kasen_bns_kilonova",
     "kilonova_afterglow_redback",
     "tophat_from_emulator",
+    # numba afterglow models: ~0.5 s per band near on axis
+    "alternativepowerlaw_redback",
+    "alternativepowerlaw_redback_refreshed",
+    "doublegaussian_redback",
+    "doublegaussian_redback_refreshed",
+    "gaussian_redback",
+    "gaussian_redback_refreshed",
+    "powerlaw_redback",
+    "powerlaw_redback_refreshed",
+    "tophat_redback",
+    "tophat_redback_refreshed",
+    "twocomponent_redback",
+    "twocomponent_redback_refreshed",
 }
 
 # Models whose SED view fails (they need a time series to evaluate).
 LIGHTCURVE_ONLY = set()
 
-# Default parameter values (in the model's own units, not log10) that replace
-# the prior midpoint, for models that fail or look odd at the midpoint.
+# Default values (in the model's own units, not log10) for parameters with
+# these names in any model, replacing the prior midpoint. The midpoint
+# viewing angle (0.8 rad) and energy (1e49 erg) make afterglows very faint.
+GLOBAL_DEFAULTS = {
+    "thv": 0.01,  # near on axis (some emulators take log(thv))
+    "loge0": 52.0,
+}
+
+# Per-model default values (model units, not log10), applied after
+# GLOBAL_DEFAULTS, for models that fail or look odd at the prior midpoint.
 DEFAULT_OVERRIDES = {
     # eta = 1 (the prior midpoint) divides by zero; 2 is a steady wind
     "csm_interaction": {"eta": 2.0},

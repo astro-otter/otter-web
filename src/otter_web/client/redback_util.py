@@ -32,10 +32,23 @@ H_KEV_S = 4.135667696e-18
 CGS_TO_MJY = 1e26  # erg/s/cm^2/Hz -> mJy
 DEFAULT_REDSHIFT = 0.05  # redshift slider default when no transient is loaded
 
+# bands offered for light curves (Hz), sorted by frequency
+STANDARD_BANDS = {
+    "1.4 GHz": 1.4e9, "3 GHz": 3e9, "6 GHz": 6e9, "10 GHz": 1e10, "15 GHz": 1.5e10,
+    "100 GHz": 1e11, "K": 1.39e14, "H": 1.81e14, "J": 2.40e14, "z": 3.32e14,
+    "i": 3.93e14, "r": 4.81e14, "g": 6.29e14, "u": 8.36e14, "UVW1": 1.15e15,
+    "UVM2": 1.34e15, "UVW2": 1.55e15, "1 keV": 2.418e17, "10 keV": 2.418e18,
+}
 # default frequencies (Hz) for light curves when no data is loaded
-OPTICAL_BANDS = {"g": 6.29e14, "r": 4.81e14, "i": 3.93e14}
-RADIO_BANDS = {"3 GHz": 3e9, "6 GHz": 6e9, "15 GHz": 1.5e10}
-XRAY_BANDS = {"1 keV": 2.418e17}
+OPTICAL_BANDS = {k: STANDARD_BANDS[k] for k in ("g", "r", "i")}
+RADIO_BANDS = {k: STANDARD_BANDS[k] for k in ("3 GHz", "6 GHz", "15 GHz")}
+XRAY_BANDS = {"1 keV": STANDARD_BANDS["1 keV"]}
+
+# light curve time axis (days) when no data is loaded, and whether it is log
+DEFAULT_TMAX = {"Afterglow": 1000, "Synchrotron": 1000, "Kilonova": 30, "Shock-powered": 30,
+                "Combined": 100, "TDE": 400}
+DEFAULT_TMAX_OTHER = 200
+LOG_TIME_CATEGORIES = {"Afterglow", "Synchrotron", "Kilonova", "Combined", "Shock-powered"}
 
 RADIO_CATEGORIES = {"Synchrotron"}
 BROADBAND_CATEGORIES = {"Afterglow", "Combined"}
@@ -183,11 +196,15 @@ def _citations(func):
 
 
 def _docstring_summary(func):
+    """The docstring's description, i.e. the text before the first :param."""
+    lines = []
     for line in (inspect.getdoc(func) or "").splitlines():
         line = line.strip()
-        if line and not line.startswith(":"):
-            return line
-    return ""
+        if line.startswith(":"):
+            break
+        if line:
+            lines.append(line)
+    return " ".join(lines)
 
 
 def _param_docs(func):
@@ -321,7 +338,7 @@ def _base_specs(name):
         priors = redback.priors.get_priors(name)
     func = redback.model_library.all_models_dict[name]
     docs = _param_docs(func)
-    overrides = excl.DEFAULT_OVERRIDES.get(name, {})
+    overrides = {**excl.GLOBAL_DEFAULTS, **excl.DEFAULT_OVERRIDES.get(name, {})}
 
     specs, fixed = [], {}
     for pname, prior in priors.items():
@@ -342,7 +359,7 @@ def _base_specs(name):
             default = float(np.clip(DEFAULT_REDSHIFT, lo, hi))
         if pname in overrides:
             v = overrides[pname]
-            default = float(np.log10(v)) if scale == "log" else float(v)
+            default = float(np.clip(np.log10(v) if scale == "log" else v, lo, hi))
         text = latex_to_text(getattr(prior, "latex_label", "")) or pname
         label = f"log10 {text}" if scale == "log" and not text.startswith("log") else text
         specs.append(
@@ -527,6 +544,17 @@ def default_frequencies(info):
     return dict(OPTICAL_BANDS)
 
 
+def band_colors(freqs):
+    """{freq: colour} for the frequencies on one plot, spread over a
+    red (low frequency) to blue (high frequency) colour scale."""
+    from plotly.colors import sample_colorscale
+    freqs = sorted({float(f) for f in freqs if f})
+    if not freqs:
+        return {}
+    pos = [0.5] if len(freqs) == 1 else list(np.linspace(0.92, 0.08, len(freqs)))
+    return dict(zip(freqs, sample_colorscale("Turbo", pos)))
+
+
 def mjy_to_abmag(flux):
     with np.errstate(all="ignore"):
         return -2.5 * np.log10(np.asarray(flux, dtype=float) * 1e-3 / 3631.0)
@@ -623,13 +651,17 @@ class _FitTimeout(Exception):
 
 
 def fit(info, specs, fixed, values, locked, data, view="lightcurve",
-        epoch=None, timeout=20.0, max_nfev=None, sigma_floor_dex=0.05):
+        epoch=None, timeout=20.0, max_nfev=None, sigma_floor_dex=0.05, n_starts=30, seed=0):
     """Least-squares fit of a model to OTTER detections with curve_fit.
 
     Fits log10(flux) in slider units (log10 for log parameters), bounded by
     the slider ranges, starting from `values`. Parameters named in `locked`
     are held fixed. Upper limits are ignored. In the SED view the model is
     evaluated at the single `epoch` (plot phase) for all points.
+
+    Before curve_fit, `n_starts` random points within the bounds are tried
+    and the fit starts from the best of those and `values`, which makes it
+    much less sensitive to a poor starting point.
 
     Returns a FitResult; if the fit hits `timeout` seconds or `max_nfev`
     evaluations, the best point found so far is returned with
@@ -688,13 +720,24 @@ def fit(info, specs, fixed, values, locked, data, view="lightcurve",
 
     message, converged, errors = "converged", True, {}
     try:
+        # coarse multi-start: logflux records the best point it sees
+        rng = np.random.default_rng(seed)
+        logflux(None, *p0)
+        for _ in range(n_starts):
+            logflux(None, *rng.uniform(lo, hi))
+        p0 = np.clip(best["theta"], lo + pad, hi - pad)
+
         popt, pcov = curve_fit(
             logflux, np.arange(len(y)), y, p0=p0, sigma=sigma, absolute_sigma=True,
             bounds=(lo, hi), method="trf", max_nfev=max_nfev, x_scale="jac",
         )
         perr = np.sqrt(np.clip(np.diag(pcov), 0, None))
-        errors = {s.name: float(e) for s, e in zip(free, perr) if np.isfinite(e)}
+        # an error larger than the slider range means the data do not constrain it
+        errors = {s.name: (float(e) if np.isfinite(e) and e < (s.max - s.min) else float("inf"))
+                  for s, e in zip(free, perr)}
         theta = popt
+        if best["chi2"] < float(np.sum(((logflux(None, *popt) - y) / sigma) ** 2)) - 1e-6:
+            theta = best["theta"]
     except _FitTimeout:
         message, converged, theta = f"stopped after {timeout:g} s; showing best so far", False, best["theta"]
     except RuntimeError as exc:  # max_nfev reached
