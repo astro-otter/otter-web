@@ -582,28 +582,25 @@ def _load_phot(transient, obs_types, label_map):
         
     return allphot, phot_types
 
-def _load_blackbody(transient):
+BB_DEFAULT_EPOCH_TOL = 1.0  # days
+BB_DEFAULT_T_MAX = 2e5  # K
+
+
+def _load_bb_phot(transient):
     """
-    Load the UV/optical photometry in F_lambda and fit a blackbody to every epoch
-    that has both UV and optical data.
+    Load the UV/optical photometry in F_lambda for blackbody fitting, plus the
+    redshift and luminosity distance. This is the slow step (clean_photometry),
+    so the page runs it once and reuses the result for every refit.
 
     Runs in a background thread (via run.io_bound). Returns a dict with the
-    photometry used, the fit results, the redshift and d_L (cm), or None if no
-    fit is possible (no redshift, no UV/optical data, no usable epochs, or an
-    otter version without blackbody fitting).
+    photometry, z and d_L (cm), or None if no fit is possible (no redshift or no
+    UV/optical detections).
     """
-    try:
-        from otter.io.blackbody import fit_blackbody_epochs
-    except ImportError:
-        logger.warning("This otter version has no blackbody module; skipping fits.")
-        return None
-
     try:
         d_l = transient.get_luminosity_distance()
         if d_l is None:
             return None
         z = transient.get_redshift()
-        d_l_cm = d_l.to(u.cm).value
 
         phot = transient.clean_photometry(
             flux_unit="erg/(s cm2 AA)",
@@ -612,20 +609,84 @@ def _load_blackbody(transient):
             obs_type="uvoir",
         )
         phot = phot[~phot.upperlimit.astype(bool)]
-
-        res = fit_blackbody_epochs(phot, z=z, d_l=d_l_cm)
     except (FailedQueryError, OtterLimitationError, KeyError) as exc:
-        logger.info(f"No blackbody fit for {transient.default_name}: {exc}")
+        logger.info(f"No blackbody photometry for {transient.default_name}: {exc}")
         return None
     except Exception as exc:
-        # never let the fit break the rest of the page
+        # never let this break the rest of the page
+        logger.error(f"Loading blackbody photometry failed: {exc}", exc_info=True)
+        return None
+
+    if len(phot) == 0:
+        return None
+
+    return {"phot": phot, "z": z, "d_l": d_l.to(u.cm).value}
+
+
+def _fit_bb(bb_data, epoch_tol, t_max, include_no_uv, host_ebv=0.0, host_rv=3.1):
+    """
+    Fit a blackbody to each epoch of the photometry loaded by _load_bb_phot.
+
+    Args:
+        bb_data (dict): output of _load_bb_phot
+        epoch_tol (float): max gap in days between points in the same epoch
+        t_max (float): upper bound on the fitted temperature, in K
+        include_no_uv (bool): if True, also fit epochs without both UV and
+            optical data
+        host_ebv (float): host-galaxy E(B-V) to correct for; 0 means none
+        host_rv (float): host-galaxy R_V
+
+    Returns:
+        (phot, res): the photometry that was fit (host-corrected if requested)
+        and a DataFrame of fit results (may be empty), or (None, None) if
+        fitting failed.
+    """
+    try:
+        from otter.io.blackbody import fit_blackbody_epochs, correct_host_extinction
+    except ImportError:
+        logger.warning("This otter version has no blackbody module; skipping fits.")
+        return None, None
+
+    t4_max = t_max / 1e4  # the fit works in units of 1e4 K
+    try:
+        phot = bb_data["phot"]
+        if host_ebv:
+            phot = correct_host_extinction(phot, z=bb_data["z"], ebv=host_ebv, rv=host_rv)
+
+        res = fit_blackbody_epochs(
+            phot,
+            z=bb_data["z"],
+            d_l=bb_data["d_l"],
+            epoch_tol=epoch_tol,
+            require_uv_optical=not include_no_uv,
+            bounds=([0, 0], [np.inf, t4_max]),
+            # the starting guess must lie inside the bounds
+            p0=(1.0, min(1.0, 0.5 * t4_max)),
+        )
+        return phot, res
+    except Exception as exc:
         logger.error(f"Blackbody fit failed: {exc}", exc_info=True)
-        return None
+        return None, None
 
-    if len(res) == 0:
-        return None
 
-    return {"phot": phot, "res": res, "z": z, "d_l": d_l_cm}
+def _bb_results_csv(res, phot, meta, settings):
+    """
+    The blackbody fit results as CSV bytes, one row per epoch, with the fit
+    settings repeated in every row so the file stands on its own.
+    """
+    out = res[["date", "date_min", "date_max", "T", "R", "L", "n_points", "filters"]].copy()
+    out.insert(1, "days_since_discovery", res["date"] - _bb_reference_mjd(phot, meta))
+    out = out.rename(columns={
+        "date": "mjd",
+        "date_min": "mjd_min",
+        "date_max": "mjd_max",
+        "T": "T_K",
+        "R": "R_cm",
+        "L": "L_erg_per_s",
+    })
+    for key, val in settings.items():
+        out[key] = val
+    return out.to_csv(index=False).encode("utf-8")
 
 
 def _bb_reference_mjd(phot, meta):
@@ -708,7 +769,10 @@ def plot_blackbody(bb, plot, meta):
                 ),
                 legend_title_text="Time Since Discovery",
             ),
+            # same size as the light curve and SED plots (plotly's default 700 x 450)
             autosize=False,
+            width=700,
+            height=450,
         )
 
         plot.figure = fig
@@ -748,7 +812,8 @@ def plot_blackbody_evolution(bb, plot, meta):
                 title_text=label, type=scale, exponentformat="power", row=i, col=1
             )
         fig.update_xaxes(title_text="Time Since Discovery [days]", row=3, col=1)
-        fig.update_layout(height=650, margin=dict(t=20))
+        # same size as the light curve and SED plots (plotly's default 700 x 450)
+        fig.update_layout(autosize=False, width=700, height=800)
 
         plot.figure = fig
         plot.update()
@@ -876,13 +941,6 @@ async def transient_subpage(transient_default_name:str):
             _load_phot, dataset, obs_types, label_map
         )
     logger.info(f"Loading the photometry took {time.time()-start}s")
-
-    bb = None
-    if "uvoir" in obs_types and label_map["uvoir"] in phot_types:
-        start = time.time()
-        with suppress_logger(logger):
-            bb = await run.io_bound(_load_blackbody, dataset)
-        logger.info(f"Blackbody fitting took {time.time()-start}s")
 
     hasphot = len(phot_types) > 0
 
@@ -1065,31 +1123,189 @@ async def transient_subpage(transient_default_name:str):
                         dataset
                     )
 
-                # Blackbody fits
-                with ui.column():
-                    ui.label("Blackbody Fits").classes("text-h6")
 
-                    if bb is None:
-                        ui.label(
-                            "No blackbody fit available. Fits need a redshift and "
-                            + "epochs with both UV and optical data."
+            # Blackbody fits: their own section, off until the user turns them on
+            if label_map["uvoir"] in phot_types:
+                with ui.column().classes("w-full"):
+                    bb_state = {"data": None, "loaded": False, "csv": b""}
+
+                    ui.label("Blackbody Fits").classes("text-h4")
+                    ui.label(
+                        "Fit a single-temperature blackbody to each epoch of UV/optical "
+                        + "photometry to estimate how the temperature, radius and "
+                        + "luminosity change over time."
+                    )
+                    bb_toggle = ui.switch("Show blackbody fits", value=False)
+
+                    with ui.row().classes("items-end") as bb_controls:
+                        bb_epoch_tol = ui.number(
+                            label="Epoch window [days]",
+                            value=BB_DEFAULT_EPOCH_TOL,
+                            min=0.1,
+                            step=0.5,
                         )
-                    else:
-                        bb_plot = ui.plotly(go.Figure())
-                        plot_blackbody(bb, bb_plot, dataset)
+                        with bb_epoch_tol.add_slot("prepend"):
+                            with ui.icon("help"):
+                                ui.tooltip("Points closer together in time than this are grouped into one epoch and fit together.")
 
-                        bb_evo_plot = ui.plotly(go.Figure())
-                        plot_blackbody_evolution(bb, bb_evo_plot, dataset)
+                        bb_t_max = ui.number(
+                            label="Max. temperature [K]",
+                            value=BB_DEFAULT_T_MAX,
+                            min=2000,
+                            step=10000,
+                        )
+                        with bb_t_max.add_slot("prepend"):
+                            with ui.icon("help"):
+                                ui.tooltip("Upper bound on the fitted temperature. Fits that hit this bound are not well constrained.")
 
+                        bb_include_no_uv = ui.checkbox(
+                            "Include epochs without UV data", value=False
+                        )
+
+                    with ui.row().classes("items-end") as bb_host_controls:
+                        bb_host_ext = ui.checkbox(
+                            "Correct for host extinction", value=False
+                        )
+                        bb_host_ebv = ui.number(
+                            label="Host E(B-V) [mag]", value=0.0, min=0, step=0.01
+                        )
+                        with bb_host_ebv.add_slot("prepend"):
+                            with ui.icon("help"):
+                                ui.tooltip("Colour excess from dust in the host galaxy, applied at the host's redshift with the G23 dust law.")
+                        bb_host_rv = ui.number(
+                            label="Host R_V", value=3.1, min=0.5, step=0.1
+                        )
+                        bb_host_ebv.bind_visibility_from(bb_host_ext, "value")
+                        bb_host_rv.bind_visibility_from(bb_host_ext, "value")
+
+                    bb_controls.bind_visibility_from(bb_toggle, "value")
+                    bb_host_controls.bind_visibility_from(bb_toggle, "value")
+
+                    bb_status = ui.label("")
+                    bb_status.bind_visibility_from(bb_toggle, "value")
+
+                    with ui.column().classes("w-full") as bb_plots:
+                        with ui.row().classes("w-full gap-10"):
+                            with ui.column():
+                                ui.label("Blackbody SED Fits").classes("text-h6")
+                                bb_plot = ui.plotly(go.Figure())
+                            with ui.column():
+                                ui.label("Luminosity, Temperature and Radius").classes("text-h6")
+                                bb_evo_plot = ui.plotly(go.Figure())
+                        ui.button(
+                            "Download Blackbody Fits (CSV)",
+                            on_click=lambda: ui.download(
+                                bb_state["csv"],
+                                f"{transient_default_name}-blackbody-fits.csv",
+                            ),
+                        )
                         ui.restructured_text('''
-                            Single-temperature blackbody fits to each epoch with
-                            both UV and optical/IR detections (corrected for Milky
-                            Way dust, not host dust). Shown in the rest frame,
-                            using the default redshift and Planck18. Points with
-                            open markers may not be host subtracted. Click a legend
-                            entry to show or hide an epoch.
+                            Single-temperature blackbody fits to each epoch
+                            (corrected for Milky Way dust, and for host dust
+                            if selected), shown in the rest frame using the default
+                            redshift and Planck18. By default only epochs
+                            with both UV and optical/IR detections are fit.
+                            Points with open markers may not be host
+                            subtracted. Click a legend entry to show or hide
+                            an epoch.
                         ''')
-                    
+                    bb_plots.set_visibility(False)
+
+                    async def _refresh_bb(*_):
+                        if not bb_toggle.value:
+                            bb_plots.set_visibility(False)
+                            return
+
+                        epoch_tol = bb_epoch_tol.value
+                        t_max = bb_t_max.value
+                        if not epoch_tol or epoch_tol <= 0:
+                            bb_status.set_text("The epoch window must be a positive number of days.")
+                            bb_plots.set_visibility(False)
+                            return
+                        if not t_max or t_max < 2000:
+                            bb_status.set_text("The maximum temperature must be at least 2000 K.")
+                            bb_plots.set_visibility(False)
+                            return
+
+                        # load the photometry the first time only
+                        if not bb_state["loaded"]:
+                            bb_status.set_text("Loading photometry for the blackbody fits...")
+                            with suppress_logger(logger):
+                                bb_state["data"] = await run.io_bound(_load_bb_phot, dataset)
+                            bb_state["loaded"] = True
+
+                        if bb_state["data"] is None:
+                            bb_status.set_text("No blackbody fit available: fits need a redshift and UV/optical detections.")
+                            bb_plots.set_visibility(False)
+                            return
+
+                        host_ebv, host_rv = 0.0, 3.1
+                        if bb_host_ext.value:
+                            host_ebv = bb_host_ebv.value
+                            host_rv = bb_host_rv.value
+                            if host_ebv is None or host_ebv < 0:
+                                bb_status.set_text("The host E(B-V) must be zero or positive.")
+                                bb_plots.set_visibility(False)
+                                return
+                            if not host_rv or host_rv <= 0:
+                                bb_status.set_text("The host R_V must be a positive number.")
+                                bb_plots.set_visibility(False)
+                                return
+
+                        bb_status.set_text("Fitting...")
+                        fit_phot, res = await run.io_bound(
+                            _fit_bb,
+                            bb_state["data"],
+                            float(epoch_tol),
+                            float(t_max),
+                            bool(bb_include_no_uv.value),
+                            float(host_ebv),
+                            float(host_rv),
+                        )
+
+                        if res is None or len(res) == 0:
+                            msg = "No epochs could be fit with these settings."
+                            if not bb_include_no_uv.value:
+                                msg += " Try a larger epoch window, or include epochs without UV data."
+                            bb_status.set_text(msg)
+                            bb_plots.set_visibility(False)
+                            return
+
+                        n_at_max = int(np.sum(np.isclose(res["T"], float(t_max), rtol=1e-3)))
+                        msg = f"Fit {len(res)} epoch(s)."
+                        if n_at_max:
+                            msg += f" {n_at_max} reached the maximum temperature and are not well constrained."
+                        n_skipped = fit_phot.attrs.get("n_host_ext_skipped", 0)
+                        if n_skipped:
+                            msg += f" {n_skipped} point(s) were outside the dust law's range and not host-corrected."
+                        bb_status.set_text(msg)
+
+                        bb_state["csv"] = _bb_results_csv(
+                            res, fit_phot, dataset,
+                            {
+                                "epoch_window_days": float(epoch_tol),
+                                "max_T_K": float(t_max),
+                                "include_epochs_without_uv": bool(bb_include_no_uv.value),
+                                "host_ebv": float(host_ebv),
+                                "host_rv": float(host_rv) if host_ebv else None,
+                                "redshift": bb_state["data"]["z"],
+                                "cosmology": "Planck18",
+                            },
+                        )
+
+                        bb = {**bb_state["data"], "phot": fit_phot, "res": res}
+                        plot_blackbody(bb, bb_plot, dataset)
+                        plot_blackbody_evolution(bb, bb_evo_plot, dataset)
+                        bb_plots.set_visibility(True)
+
+                    bb_toggle.on_value_change(_refresh_bb)
+                    bb_include_no_uv.on_value_change(_refresh_bb)
+                    bb_host_ext.on_value_change(_refresh_bb)
+                    # refit when the user finishes typing, not on every keystroke
+                    for box in (bb_epoch_tol, bb_t_max, bb_host_ebv, bb_host_rv):
+                        box.on("blur", _refresh_bb)
+                        box.on("keydown.enter", _refresh_bb)
+
             all_phot_refs = []
             all_phot_hrns = []
             for ref, hrn in zip(allphot.reference, allphot.human_readable_refs):
