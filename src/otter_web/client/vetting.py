@@ -1,33 +1,33 @@
 from typing import Optional
-import glob
 import os
-import io
 import json
-from datetime import datetime
 import logging
 from copy import deepcopy
 
-import pandas as pd
-
-from ..config import vetting_password, unrestricted_page_routes, otterpath, API_URL, WEB_BASE_URL
+from ..config import vetting_password, WEB_BASE_URL
 from ..theme import frame
+from .upload import db as vetting_db  # Otter connection as the vetting user
+from .transient_pages import plot_lightcurve, _load_phot, ADS_BASE_URL, suppress_logger
+from .vetting_util import (
+    summarize, parse_submitter, is_approved, references, find_match,
+    approve_dataset, photometry_rows, APPROVED_TAG,
+)
 
-from otter import Otter, Transient
+from otter import Transient
 
 from fastapi import Request
 from fastapi.responses import RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from pyArango.connection import Connection
-from pyArango.database import Database
-
-from nicegui import app, ui
+from plotly import graph_objects as go
+from nicegui import app, ui, run, context
 
 log = logging.getLogger("otter-log")
 
 passwords = {"vetting-user": vetting_password}
 
-transient_to_approve = {}
+OBS_TYPES = {'radio': 'mJy', 'uvoir': 'mag(AB)', 'xray': 'uJy'}
+LABEL_MAP = {'radio': 'Radio', 'xray': 'X-Ray', 'uvoir': 'UV/Optical/IR'}
 
 class AuthMiddleware(BaseHTTPMiddleware):
     """This middleware restricts access to all NiceGUI pages.
@@ -45,257 +45,540 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
 app.add_middleware(AuthMiddleware)
 
+# ---------------------------------------------------------------------------
+# database access (all blocking, call through run.io_bound)
+# ---------------------------------------------------------------------------
+
+_PENDING = 'NOT REGEX_TEST(t.schema_version.comment, "\\\\|\\\\s*approved\\\\s*$", true)'
+
+def _aql(query, **bind):
+    return list(vetting_db.AQLQuery(query, bindVars=bind, rawResults=True, batchSize=1000))
+
+def _load_rows():
+    docs = _aql("""
+        FOR t IN vetting
+        SORT t.name.default_name, t._key
+        RETURN {
+            _key: t._key, name: t.name, schema_version: t.schema_version,
+            reference_alias: t.reference_alias,
+            photometry: (FOR p IN t.photometry || []
+                         RETURN {raw: p.raw, obs_type: p.obs_type, reference: p.reference})
+        }
+    """)
+    return [summarize(d) for d in docs]
+
+def _pending_keys():
+    return _aql(f"""
+        FOR t IN vetting FILTER {_PENDING}
+        SORT t.name.default_name, t._key RETURN t._key
+    """)
+
+def _fetch(key):
+    res = _aql("FOR t IN vetting FILTER t._key == @key RETURN t", key=key)
+    return res[0] if res else None
+
+def _save(key, data):
+    data = {k: v for k, v in data.items() if k not in ("_id", "_key", "_rev")}
+    _aql("REPLACE @key WITH @doc IN vetting", key=key, doc=data)
+
+def _mark_approved(key):
+    _aql("""
+        FOR t IN vetting FILTER t._key == @key
+        UPDATE t WITH {schema_version: {comment: CONCAT(t.schema_version.comment, @tag)}}
+        IN vetting
+    """, key=key, tag=APPROVED_TAG)
+
+def _approve(key):
+    doc = _fetch(key)
+    if doc is None:
+        raise ValueError("dataset no longer exists")
+    if is_approved(doc["schema_version"]["comment"]):
+        raise ValueError("already approved")
+    outcome = approve_dataset(doc, vetting_db)
+    # only tag it once the data actually made it into the transients collection
+    _mark_approved(key)
+    return outcome
+
+def _reject(key):
+    _aql("REMOVE @key IN vetting", key=key)
+    log.info(f"Rejected dataset {key}!")
+
+def _ledger_entry(key):
+    """otterbot's notes on the paper this document came from, if we can read them"""
+    try:
+        res = _aql(
+            "FOR l IN otterbot_ledger FILTER @key IN (l.vetting_keys || []) RETURN l",
+            key=key
+        )
+        return res[0] if res else None
+    except Exception as e:
+        log.debug(f"Could not read the otterbot ledger: {e}")
+        return None
+
+def _match_and_phot(doc):
+    """The existing OTTER object at these coordinates and its photometry"""
+    res = find_match(doc, vetting_db)
+    if len(res) != 1:
+        return res, None
+    try:
+        _, phot = _load_phot(res[0], OBS_TYPES, LABEL_MAP)
+    except Exception as e:
+        log.warning(f"Could not load the matched OTTER photometry: {e}")
+        phot = None
+    return res, phot
+
+def _vetting_url(key=""):
+    return os.path.join(WEB_BASE_URL, "vetting", key)
+
+def _ads_link(ref):
+    # bibcodes are 19 characters starting with the year
+    if len(ref) == 19 and ref[:4].isdigit():
+        ui.link(ref, ADS_BASE_URL + ref, new_tab=True)
+    else:
+        ui.label(ref)
+
+async def _confirm(title, names):
+    with ui.dialog() as dialog, ui.card():
+        ui.label(title).classes("text-h6")
+        shown = ", ".join(names[:30]) + (f" ... (+{len(names) - 30} more)" if len(names) > 30 else "")
+        ui.label(shown).classes("text-body2")
+        with ui.row():
+            ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat")
+            ui.button("Yes", on_click=lambda: dialog.submit(True))
+    ok = await dialog
+    dialog.delete()
+    return bool(ok)
+
+# ---------------------------------------------------------------------------
+# list page
+# ---------------------------------------------------------------------------
+
 @ui.page(os.path.join(WEB_BASE_URL, 'vetting'))
-def vetting() -> None:
+async def vetting() -> None:
     def logout() -> None:
         app.storage.user.clear()
         ui.navigate.to(WEB_BASE_URL)
 
+    columns = [
+        {"name": "name", "label": "Transient", "field": "name", "sortable": True, "align": "left"},
+        {"name": "source", "label": "Source", "field": "source", "sortable": True, "align": "left"},
+        {"name": "submitter", "label": "Uploader / Paper", "field": "submitter", "sortable": True, "align": "left"},
+        {"name": "n_points", "label": "# Points", "field": "n_points", "sortable": True},
+        {"name": "obs_types", "label": "Obs. Types", "field": "obs_types", "align": "left"},
+        {"name": "in_otter", "label": "Already in OTTER?", "field": "in_otter", "sortable": True},
+        {"name": "status", "label": "Status", "field": "status", "sortable": True, "align": "left"},
+    ]
+    all_rows = []
+
     with frame():
-
-        columns = [
-            {
-                "name": "approved",
-                "label": "Approved?",
-                "field": "approved",
-                "required": True,
-                "sortable": True,
-                "align": "left"
-            },
-            {
-                "name": "dataset_id",
-                "label": "Dataset Unique ID",
-                "field": "dataset_id",
-                "required": True                
-            },
-            {
-                "name": "uploader_name",
-                "label": "Uploader Name",
-                "field": "uploader_name",
-                "required": True,
-                "sortable": True,
-                "align": "left",
-            },
-            {
-                "name": "uploader_email",
-                "label": "Uploader Email",
-                "field": "uploader_email",
-                "required": True,
-                "sortable": True,
-                "align": "left"
-            },
-        ]
-
-        rows = []
-        conn = Connection(
-            username="vetting-user",
-            password=vetting_password,
-            arangoURL=API_URL
+        ui.label("Datasets to be Vetted").classes("text-h5")
+        ui.markdown(
+            "Click a name to review it (light curve, photometry table, JSON). "
+            "Tick rows to approve or reject several at once — e.g. pick a paper to "
+            "select everything otterbot extracted from it."
         )
 
-        db = Database(conn, "otter")
-        transients_to_vet = db.AQLQuery("FOR t IN vetting RETURN t")
-        for t in transients_to_vet:
-            comment = t["schema_version"]["comment"].split("|")
-            name, email = comment[0:2]
+        with ui.row().classes("items-center w-full"):
+            search = ui.input("Search name / bibcode / uploader").props("clearable").classes("w-72")
+            source = ui.select(["all", "web", "otterbot", "unknown"], value="all", label="Source").classes("w-32")
+            paper = ui.select([], label="Paper", with_input=True, clearable=True).classes("w-64")
+            show_approved = ui.switch("Show approved", value=False)
+            ui.button(icon="refresh", on_click=lambda: reload()).props("flat round")
 
-            name = name.replace("Uploader:", "").strip()
-            email = email.replace("Email:", "").strip()
-            approved = "approved" in t["schema_version"]["comment"].lower()
-            rows.append(
-                {
-                    "approved" : "Yes" if approved else "Not yet!",
-                    "dataset_id": t["_id"],
-                    "uploader_name": name,
-                    "uploader_email": email,
-                }
-            )
+        with ui.row().classes("items-center"):
+            select_all = ui.button("Select all matching", on_click=lambda: select_matching()).props("outline")
+            ui.button("Clear selection", on_click=lambda: set_selection([])).props("flat")
+            approve_btn = ui.button("Approve selected", color="green", on_click=lambda: bulk("approve"))
+            reject_btn = ui.button("Reject selected", color="red", on_click=lambda: bulk("reject"))
+            selected_label = ui.label("")
 
-        
-        ui.label("Datasets to be Vetted").classes("text-h5")
-        
+        progress = ui.label("").classes("text-body2")
+
         table = (
-            ui.table(columns=columns, rows=rows, row_key="id", pagination=10)
+            ui.table(columns=columns, rows=[], row_key="_key", selection="multiple",
+                     pagination={"rowsPerPage": 25, "sortBy": "name"})
             .props("flat")
             .classes("w-full")
         )
-        
-        table.add_slot(
-            'body-cell-title',
-            r'<td><a :href="props.row.url">{{ props.row.title }}</a></td>'
-        )
-        table.on(
-            'rowClick',
-            lambda e : ui.navigate.to(
-                os.path.join(
-                    WEB_BASE_URL,
-                    f'{e.args[1]["dataset_id"]}'
-                )
-            )
-        )
-            
+        table.add_slot('body-cell-name', r'''
+            <q-td :props="props"><a :href="props.row.url" class="text-primary">{{ props.value }}</a></q-td>
+        ''')
+        table.add_slot('body-cell-submitter', r'''
+            <q-td :props="props">
+              <a v-if="props.row.ads_url" :href="props.row.ads_url" target="_blank" class="text-primary">{{ props.value }}</a>
+              <span v-else>{{ props.value }}</span>
+            </q-td>
+        ''')
+        table.add_slot('body-cell-status', r'''
+            <q-td :props="props">
+              <q-badge :color="props.value == 'approved' ? 'green' : 'orange'">{{ props.value }}</q-badge>
+            </q-td>
+        ''')
+
         with ui.column().classes('bottom items-center'):
             ui.button(on_click=logout, icon='logout').props('outline round')
 
-@ui.page(os.path.join(WEB_BASE_URL, "vetting/{dataset_id}"))
-def vetting_subpage(dataset_id):
+    def matching_rows():
+        q = (search.value or "").lower().strip()
+        out = []
+        for r in all_rows:
+            if r["approved"] and not show_approved.value:
+                continue
+            if source.value != "all" and r["source"] != source.value:
+                continue
+            if paper.value and paper.value != r["bibcode"] and paper.value not in r["refs"]:
+                continue
+            if q and q not in f"{r['name']} {r['submitter']} {r['refs']}".lower():
+                continue
+            out.append(r)
+        return out
 
-    conn = Connection(
-        username="vetting-user",
-        password=vetting_password,
-        arangoURL=API_URL
+    def set_selection(rows):
+        table.selected = rows
+        table.update()
+        update_selection_label()
+
+    def update_selection_label(*_):
+        n = len(table.selected)
+        selected_label.text = f"{n} selected" if n else ""
+        approve_btn.set_enabled(n > 0)
+        reject_btn.set_enabled(n > 0)
+
+    def apply_filters(*_):
+        table.rows = matching_rows()
+        visible = {r["_key"] for r in table.rows}
+        table.selected = [r for r in table.selected if r["_key"] in visible]
+        table.update()
+        select_all.text = f"Select all {len(table.rows)} matching"
+        update_selection_label()
+
+    def select_matching():
+        set_selection(list(table.rows))
+
+    async def reload():
+        progress.text = "Loading..."
+        rows = await run.io_bound(_load_rows)
+        for r in rows:
+            r["url"] = _vetting_url(r["_key"])
+            r["ads_url"] = ADS_BASE_URL + r["bibcode"] if r["bibcode"] else ""
+            r["status"] = "approved" if r["approved"] else "pending"
+        all_rows[:] = rows
+        paper.options = sorted({
+            ref for r in rows for ref in r["refs"].split(", ") + [r["bibcode"]]
+            if len(ref) == 19 and ref[:4].isdigit()
+        })
+        paper.update()
+        n_pending = sum(not r["approved"] for r in rows)
+        progress.text = f"{n_pending} pending, {len(rows) - n_pending} approved"
+        apply_filters()
+
+    async def bulk(action):
+        rows = list(table.selected)
+        if action == "approve":
+            skipped = [r for r in rows if r["approved"]]
+            rows = [r for r in rows if not r["approved"]]
+            if skipped:
+                ui.notify(f"Skipping {len(skipped)} already approved", type="info")
+        if not rows:
+            return
+        names = [r["name"] for r in rows]
+        verb = "Approve" if action == "approve" else "Permanently delete (reject)"
+        if not await _confirm(f"{verb} {len(rows)} dataset(s)?", names):
+            return
+
+        approve_btn.disable()
+        reject_btn.disable()
+        fn = _approve if action == "approve" else _reject
+        failures = []
+        for i, r in enumerate(rows, 1):
+            progress.text = f"{action.capitalize()}: {i}/{len(rows)} ({r['name']})"
+            try:
+                await run.io_bound(fn, r["_key"])
+            except Exception as e:
+                log.exception(e)
+                failures.append(f"{r['name']} ({r['_key']}): {e}")
+
+        n_ok = len(rows) - len(failures)
+        done = {"approve": "Approved", "reject": "Rejected"}[action]
+        ui.notify(f"{done} {n_ok}/{len(rows)}",
+                  type="positive" if not failures else "warning")
+        if failures:
+            with ui.dialog() as d, ui.card():
+                ui.label(f"{len(failures)} failed").classes("text-h6")
+                for f in failures:
+                    ui.label(f).classes("text-body2")
+                ui.button("Close", on_click=d.close)
+            d.open()
+
+        table.selected = []
+        await reload()
+
+    table.on_select(update_selection_label)
+    for el in (search, source, paper, show_approved):
+        el.on_value_change(apply_filters)
+
+    try:
+        await context.client.connected(timeout=30)
+    except TimeoutError:
+        return
+    await reload()
+
+# ---------------------------------------------------------------------------
+# single dataset page
+# ---------------------------------------------------------------------------
+
+def _overlay(plot, phot, show_limits):
+    """Draw the photometry already in OTTER underneath the uploaded data, in grey"""
+    if phot is None or len(phot) == 0:
+        return
+    if not show_limits:
+        phot = phot[~phot.upperlimit]
+    trace = go.Scatter(
+        x=phot.converted_date,
+        y=phot.converted_flux.astype(float),
+        mode="markers",
+        name="Already in OTTER",
+        marker=dict(
+            color="grey", opacity=0.35, size=8,
+            symbol=["triangle-down" if u else "circle" for u in phot.upperlimit],
+        ),
+        customdata=phot[["telescope", "filter_name", "human_readable_refs"]].values,
+        hovertemplate="<b>Already in OTTER</b><br>Date: %{x}<br>Flux: %{y}<br>"
+                      "Telescope: %{customdata[0]}<br>Filter: %{customdata[1]}<br>"
+                      "Source: %{customdata[2]}<extra></extra>",
     )
-    
-    db = Database(conn, "otter")
-    t_doc = db.fetchDocument(f"vetting/{dataset_id}")
+    fig = plot.figure
+    fig.add_trace(trace)
+    fig.data = (fig.data[-1],) + fig.data[:-1]  # draw underneath the upload
+    plot.update()
 
-    global transient_to_approve
-    transient_to_approve = t_doc.getStore()
+@ui.page(os.path.join(WEB_BASE_URL, "vetting/{dataset_id}"))
+async def vetting_subpage(dataset_id: str):
 
-    comments = transient_to_approve["schema_version"]["comment"].split("|")
-    name, email = comments[0:2]
-    name = name.replace("Uploader:", "").strip()
-    email = email.replace("Email:", "").strip()
+    doc = await run.io_bound(_fetch, dataset_id)
+    pending = await run.io_bound(_pending_keys)
 
     with frame():
+        if doc is None:
+            ui.label(f"Dataset {dataset_id} no longer exists (approved and removed, or rejected).")
+            ui.link("Back to the vetting list", _vetting_url())
+            return
 
-        ui.label(f"Dataset {dataset_id}").classes("text-h4")
+        comment = doc["schema_version"]["comment"]
+        sub = parse_submitter(comment)
+        approved = is_approved(comment)
+        name = doc.get("name", {}).get("default_name", "?")
+
+        # where to go next: the following pending dataset, wrapping around
+        others = [k for k in pending if k != dataset_id]
+        if dataset_id in pending:
+            i = pending.index(dataset_id)
+            prev_key = pending[i - 1] if i > 0 else None
+            next_key = pending[i + 1] if i + 1 < len(pending) else (others[0] if others else None)
+        else:
+            prev_key, next_key = None, (others[0] if others else None)
+
+        def go_next():
+            ui.navigate.to(_vetting_url(next_key) if next_key else _vetting_url())
+
+        async def approve():
+            approve_btn.disable()
+            n = ui.notification("Merging into OTTER, this may take a little...", spinner=True, timeout=None)
+            try:
+                outcome = await run.io_bound(_approve, dataset_id)
+            except Exception as e:
+                log.exception(e)
+                n.dismiss()
+                ui.notify(f"Approval failed: {e}", type="negative", multi_line=True, timeout=0, close_button=True)
+                approve_btn.enable()
+                return
+            n.dismiss()
+            ui.notify(f"Approved {name}: {outcome}", type="positive")
+            go_next()
+
+        async def reject():
+            if not await _confirm(f"Permanently delete (reject) {name}?", [dataset_id]):
+                return
+            await run.io_bound(_reject, dataset_id)
+            ui.notify(f"Rejected {name}", type="positive")
+            go_next()
+
+        with ui.row().classes("items-center w-full"):
+            ui.button(icon="arrow_back", on_click=lambda: ui.navigate.to(_vetting_url())).props("flat round").tooltip("Back to list")
+            ui.label(name).classes("text-h4")
+            ui.badge("approved" if approved else "pending", color="green" if approved else "orange")
+            ui.space()
+            ui.label(f"{len(pending)} pending").classes("text-body2")
+            ui.button(icon="chevron_left", on_click=lambda: ui.navigate.to(_vetting_url(prev_key))) \
+                .props("flat round").tooltip("Previous pending").set_enabled(prev_key is not None)
+            ui.button(icon="chevron_right", on_click=go_next).props("flat round") \
+                .tooltip("Next pending").set_enabled(next_key is not None)
 
         with ui.row():
-            ui.button("Approve", color='green',
-                      on_click=lambda:approve(t_doc))
-            ui.button("Reject", color='red', on_click=lambda:reject(dataset_id, conn))
-            
+            approve_btn = ui.button("Approve", color="green", on_click=approve)
+            if approved:
+                approve_btn.disable()
+                approve_btn.tooltip("Already approved")
+            ui.button("Reject", color="red", on_click=reject)
             ui.button(
-                "Download Dataset",
-                color='grey',
-                on_click=lambda:download_dataset(transient_to_approve, dataset_id)
-            )
-        
-        msg = f"""
-**Instructions**
-        
-Please review the JSON data shown below in the editor. If you have minor edits please
-switch to the "text" tab at the top left of the editor, make those changes, and click
-"Save Changes" at the bottom. Use the above buttons to Approve and Deny this dataset.
-If you have major changes, please contact the uploader via the information below.
-
-**Uploader Information**
-
-*Uploader Name*: {name}\n
-*Uploader Email*: {email}
-
-**JSON Data**        
-"""
-
-        ui.restructured_text(msg)
-        editor = ui.json_editor(
-            {'content': {'json': transient_to_approve}},
-        ).classes('w-full')
-
-        async def save_data():
-            global transient_to_approve
-            data = await editor.run_editor_method("get")
-            transient_to_approve = data['json']
-            ui.notify("Changes saved!")
-            
-        ui.button("Save Changes", on_click=save_data)
-        
-        
-def approve(doc, testing=False):
-
-    global transient_to_approve
-    t = transient_to_approve
-    tpatch = deepcopy(t)
-    tpatch["schema_version"]["comment"] = t["schema_version"]["comment"] + " | approved"
-    doc.set(tpatch)
-    doc.patch()
-    
-    print(doc.getPatches())
-    
-    n = ui.notification("Processing the data, this may take a little...")
-    n.spinner = True
-    
-    try:
-        # this will upload the dataset to the transients collection in the arangodb
-        # database
-        db = Otter(
-            username="vetting-user",
-            password=vetting_password,
-            url = API_URL
-        )
-
-        res = db.query(coords=Transient(t).get_skycoord())
-        if len(res) > 1:
-            raise OtterLimitationError(
-                "Some objects in Otter are too close! Consider reducing the search radius!"
+                "Download JSON", color="grey",
+                on_click=lambda: ui.download(
+                    json.dumps(doc, indent=2).encode("utf-8"), f"{name}-{dataset_id}.json"
+                ),
             )
 
-        elif len(res) == 1:
-            log.info("Match found in OTTER for this transient, merging!")
-            # this object exists in otter already, let's grab the transient data and
-            # merge the files
+        try:
+            coord = Transient(deepcopy(doc)).get_skycoord().to_string("hmsdms", sep=":", precision=2)
+        except Exception as e:
+            coord = f"could not parse coordinates: {e}"
 
-            # save and remove some keys so the merging works
-            _key = res[0]["_key"]
-            _id = str(res[0]["_id"])
-            del res[0]["_ra"]
-            del res[0]["_dec"]
-            del res[0]["_key"]
-            del res[0]["_id"]
-            del res[0]["_rev"] # we don't need to save this one
-            
-            merged = Transient(t) + res[0]
-            
-            # copy over the special arangodb keys
-            merged["_key"] = _key
-            merged["_id"] = _id.replace("vetting", "transients")
-            skycoord = merged.get_skycoord()
-            merged["_ra"] = skycoord.ra.deg
-            merged["_dec"] = skycoord.dec.deg
-
-            # we also have to delete the document from the OTTER database
-            if not testing:
-                log.debug(f"Overwriting old document: {_id}")
+        with ui.grid(columns="auto 1fr").classes("gap-x-6 gap-y-1"):
+            ui.label("Dataset ID").classes("font-bold")
+            ui.label(dataset_id)
+            ui.label("Coordinates").classes("font-bold")
+            ui.label(coord)
+            ui.label("Submitted by").classes("font-bold")
+            if sub["source"] == "web":
+                with ui.row().classes("gap-1"):
+                    ui.label(f"{sub['name']} (web upload) —")
+                    ui.link(sub["email"], f"mailto:{sub['email']}")
+            elif sub["source"] == "otterbot":
+                with ui.row().classes("gap-1"):
+                    ui.label("otterbot, from")
+                    _ads_link(sub["bibcode"])
             else:
-                log.debug(f"Would delete\n{_id}")
+                ui.label(sub.get("comment", ""))
+            ui.label("References").classes("font-bold")
+            with ui.row().classes("gap-3"):
+                for ref in references(doc):
+                    _ads_link(ref)
+            ui.label("Already in OTTER?").classes("font-bold")
+            match_box = ui.row().classes("gap-1")
+            with match_box:
+                ui.spinner(size="sm")
 
-        else:
-            log.info("No match found in OTTER, uploading as a new transient!")
-            # remove protected keys that will need to get updated
-            del t["_id"]
-            del t["_key"]
-            del t["_rev"]
-            
-            merged = t
+        ledger_box = ui.column().classes("w-full")
 
-        doc = db.upload(merged, collection="transients", testing=testing)
-        
-    except Exception as e:
-        ui.notify("Processing the dataset failed, please check again!", type="negative")
-        ui.notify(e, type="negative")
-        log.exception(e)
+        ui.label("Light Curve").classes("text-h5")
+        ui.markdown(
+            "Coloured points are the uploaded data; grey points are what OTTER already has "
+            "for this object. Compare against the figures in the paper."
+        )
+        plot_box = ui.column().classes("w-full")
+        with plot_box:
+            with ui.row().classes("items-center"):
+                ui.spinner(size="lg")
+                ui.label("Loading photometry...")
+
+        ui.label("Photometry As Uploaded").classes("text-h5")
+        phot_rows = photometry_rows(doc)
+        phot_cols = [
+            {"name": k, "label": k.replace("_", " ").title(), "field": k, "sortable": True, "align": "left"}
+            for k in ("date", "date_format", "filter", "value", "error", "units",
+                      "upperlimit", "obs_type", "telescope", "reference", "source")
+        ]
+        phot_table = ui.table(columns=phot_cols, rows=phot_rows, row_key="id",
+                              pagination=20).props("flat dense").classes("w-full")
+        ui.input("Filter rows").bind_value_to(phot_table, "filter").classes("w-64")
+
+        with ui.expansion("Edit JSON", icon="edit").classes("w-full"):
+            ui.markdown(
+                "Switch to the *text* tab in the editor for minor fixes, then **Save Changes**. "
+                "Save before approving — approval uses what is stored in the database. "
+                "Major problems: contact the uploader."
+            )
+            editor = ui.json_editor({'content': {'json': doc}}).classes('w-full')
+
+            async def save_data():
+                data = (await editor.run_editor_method("get"))["json"]
+                try:
+                    await run.io_bound(_save, dataset_id, data)
+                except Exception as e:
+                    ui.notify(f"Saving failed: {e}", type="negative")
+                    return
+                ui.notify("Changes saved! Reloading...", type="positive")
+                ui.navigate.reload()
+
+            ui.button("Save Changes", on_click=save_data)
+
+    try:
+        await context.client.connected(timeout=30)
+    except TimeoutError:
         return
-    
-    ui.navigate.to(os.path.join(WEB_BASE_URL, "vetting"))
-    ui.notification("Data was successfully processed!")
 
-    log.info(f"Successfully imported dataset: {t}")
-    
-def reject(dataset_id, conn):
+    # slow work after the page is on screen
+    if sub["source"] == "otterbot":
+        entry = await run.io_bound(_ledger_entry, dataset_id)
+        if entry and (entry.get("warnings") or entry.get("quotes")):
+            with ledger_box:
+                with ui.expansion(
+                    f"otterbot notes on {entry.get('bibcode', 'this paper')} "
+                    f"({len(entry.get('warnings') or [])} warnings)",
+                    icon="smart_toy", value=bool(entry.get("warnings")),
+                ).classes("w-full"):
+                    if entry.get("title"):
+                        ui.label(entry["title"]).classes("italic")
+                    for w in entry.get("warnings") or []:
+                        ui.label(f"⚠ {w}").classes("text-body2")
+                    if entry.get("quotes"):
+                        ui.code(json.dumps(entry["quotes"], indent=1), language="json").classes("w-full")
 
-    db = Database(conn, "otter")
-    t_doc = db.fetchDocument(f"vetting/{dataset_id}")
-    t_doc.delete()
-    
-    ui.navigate.to(os.path.join(WEB_BASE_URL, "vetting"))
-    ui.notify("Rejection successful!", type="positive")
+    transient = Transient(deepcopy(doc))
+    try:
+        with suppress_logger(log):
+            (matches, match_phot), (_, phot_types) = await run.io_bound(
+                lambda: (_match_and_phot(doc), _load_phot(transient, OBS_TYPES, LABEL_MAP))
+            )
+        load_error = None
+    except Exception as e:
+        log.exception(e)
+        matches, match_phot, phot_types, load_error = [], None, {}, e
 
-    log.info(f"Rejected dataset {dataset_id}!")
-    
-def download_dataset(t, dataset_id):
-    ui.download(bytes(t), f"{dataset_id}.csv")
-        
+    match_box.clear()
+    with match_box:
+        if len(matches) == 0:
+            ui.label("No — this will be added as a new transient")
+        elif len(matches) == 1:
+            mname = matches[0]["name"]["default_name"]
+            ui.label("Yes, will merge into")
+            ui.link(mname, os.path.join(WEB_BASE_URL, "transient", mname), new_tab=True)
+        else:
+            ui.label(
+                "Multiple objects match, approval will fail: "
+                + ", ".join(m["name"]["default_name"] for m in matches)
+            ).classes("text-negative")
+
+    plot_box.clear()
+    with plot_box:
+        if load_error is not None:
+            ui.label(f"Could not process the photometry: {load_error}").classes("text-negative")
+            return
+        if not phot_types:
+            ui.label("No usable photometry in this dataset.")
+            return
+
+        options = list(phot_types.keys())
+        plot_lc = ui.plotly(go.Figure()).classes("w-full")
+
+        def redraw(*_):
+            label = toggle.value
+            plot_lightcurve(phot_types[label], label, plot_lc, transient,
+                            show_limits=bool(show_limits.value))
+            if show_existing.value and match_phot:
+                _overlay(plot_lc, match_phot.get(label), bool(show_limits.value))
+
+        with ui.row().classes("items-center"):
+            toggle = ui.toggle(options, value=options[0], on_change=redraw)
+            if len(options) == 1:
+                toggle.disable()
+            show_limits = ui.checkbox("Show upper limits", value=True, on_change=redraw)
+            show_existing = ui.checkbox("Show data already in OTTER", value=True, on_change=redraw)
+            if not match_phot:
+                show_existing.disable()
+
+        redraw()
+
+
 @ui.page(os.path.join(WEB_BASE_URL, 'login'))
 def login() -> Optional[RedirectResponse]:
     def try_login() -> None:  # local function to avoid passing username and password as arguments
@@ -313,4 +596,3 @@ def login() -> Optional[RedirectResponse]:
             password = ui.input('Password', password=True, password_toggle_button=True).on('keydown.enter', try_login)
             ui.button('Log in', on_click=try_login)
         return None
-
