@@ -44,6 +44,25 @@ async def go_to_random_transient():
         return
     ui.navigate.to(os.path.join(WEB_BASE_URL, "transient", names[0]))
 
+# give the search form inputs their own background so they stand out from the page
+SEARCH_FORM_CSS = """
+.home-search .q-field__control {
+    background: #ffffff;
+    border-radius: 8px;
+    padding: 0 12px;
+}
+.home-search .q-field__control:before {
+    border: 1px solid #c3cddb;
+    border-radius: 8px;
+}
+.body--dark .home-search .q-field__control {
+    background: #1e1e1e;
+}
+.body--dark .home-search .q-field__control:before {
+    border-color: #3a3a3a;
+}
+"""
+
 @ui.page(f"{WEB_BASE_URL}")
 async def page():
 
@@ -60,12 +79,9 @@ async def page():
     )
 
     with frame():
-        with ui.row().classes("w-full items-center no-wrap gap-8 q-py-md"):
-            ui.image(
-                "src/otter_web/static/logo.png"
-            ).classes("w-32 shrink-0")
-
-            with ui.column().classes("gap-2"):
+        ui.add_css(SEARCH_FORM_CSS)
+        with ui.row().classes("w-full items-center no-wrap gap-8"):
+            with ui.column().classes("grow gap-2 q-py-md"):
                 ui.label(
                     "The Open mulTiwavelength Transient Event Repository"
                 ).classes("text-h3 text-weight-medium")
@@ -81,8 +97,13 @@ async def page():
                     "Go to a random transient that has photometry"
                 )
 
-        ui.label("Simple Search Form").classes("text-h4 q-mt-md")
-        partial_show_form()
+                ui.label("Simple Search Form").classes("text-h4 q-mt-lg")
+                with ui.element("div").classes("home-search"):
+                    partial_show_form()
+
+            ui.image(
+                "src/otter_web/static/logo.png"
+            ).classes("w-72 shrink-0 max-md:hidden")
 
         ui.label("Search Results").classes("text-h4 q-mt-md")
         post_table([]) # start with an empty results table
