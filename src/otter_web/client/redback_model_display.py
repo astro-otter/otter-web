@@ -488,7 +488,8 @@ class RedbackPage:
         if self.transient_name:
             query["transient"] = self.transient_name
         try:
-            ui.navigate.history.replace(f"{PAGE_URL}?{urlencode(query)}")
+            # query string only: keeps the current path, including any proxy prefix
+            ui.navigate.history.replace(f"?{urlencode(query)}")
         except Exception:  # not critical
             pass
 
