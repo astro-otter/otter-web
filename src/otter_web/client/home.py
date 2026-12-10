@@ -1,5 +1,6 @@
+import os
 import pandas as pd
-from nicegui import ui
+from nicegui import ui, run
 from typing import List
 import datetime
 
@@ -11,7 +12,7 @@ from ..theme import frame
 from ..config import API_URL, WEB_BASE_URL
 
 from .transient_pages import *
-from .search_util import SearchResults, simple_form, _post_table
+from .search_util import SearchResults, simple_form, _post_table, db
 
 from otter import Otter, Transient
 
@@ -25,6 +26,23 @@ logger = logging.getLogger("otter-log")
 
 logger.info(API_URL)
 logger.info(f"Opening API server on {API_URL}...")
+
+RANDOM_TRANSIENT_QUERY = """
+FOR t IN transients
+    FILTER 'photometry' IN ATTRIBUTES(t) AND LENGTH(t.photometry) > 0
+    SORT RAND()
+    LIMIT 1
+    RETURN t.name.default_name
+"""
+
+async def go_to_random_transient():
+    names = await run.io_bound(
+        lambda: list(db.AQLQuery(RANDOM_TRANSIENT_QUERY, rawResults=True))
+    )
+    if not names:
+        ui.notify("Could not find a transient with photometry", type="negative")
+        return
+    ui.navigate.to(os.path.join(WEB_BASE_URL, "transient", names[0]))
 
 @ui.page(f"{WEB_BASE_URL}")
 async def page():
@@ -52,6 +70,12 @@ async def page():
             ui.label(
                 "The Open mulTiwavelength Transient Event Repository"
             ).classes("text-h2 col-span-12")
+
+        ui.button(
+            "View Random Transient",
+            icon="shuffle",
+            on_click=go_to_random_transient,
+        ).tooltip("Go to a random transient that has photometry")
             
         # Display the initial
         with ui.grid(rows="40px auto").classes("w-full") as grid:            
