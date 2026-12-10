@@ -7,6 +7,7 @@ from nicegui import ui, context, background_tasks, run
 import numpy as np
 import pandas as pd
 import time
+from urllib.parse import urlencode
 from requests.exceptions import RequestException
 
 from astropy.time import Time
@@ -664,6 +665,14 @@ async def transient_subpage(transient_default_name:str):
                             f"{transient_default_name}.json"
                         )
                     )
+                    ui.button(
+                        "Model with Redback",
+                        icon="auto_graph",
+                        on_click=lambda: ui.navigate.to(
+                            os.path.join(WEB_BASE_URL, "redback_interactive")
+                            + "?" + urlencode({"transient": transient_default_name})
+                        ),
+                    ).props("outline").tooltip("Plot and fit Redback models to this transient's photometry")
                 phot_download_row = ui.row() # filled in once photometry loads
 
             with ui.column().classes("col-span-3"):
