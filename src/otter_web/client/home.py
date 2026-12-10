@@ -60,31 +60,32 @@ async def page():
     )
 
     with frame():
-        imsize=32
-        with ui.grid(rows=1, columns=16).classes("gap-0 no-wrap"):
+        with ui.card().classes("w-full q-pa-lg").props("flat bordered"):
+            with ui.row().classes("w-full items-center no-wrap gap-8"):
+                ui.image(
+                    "src/otter_web/static/logo.png"
+                ).classes("w-32 shrink-0")
 
-            ui.image(
-                "src/otter_web/static/logo.png"
-            ).classes(f"w-{imsize} col-span-4")
-            
-            ui.label(
-                "The Open mulTiwavelength Transient Event Repository"
-            ).classes("text-h2 col-span-12")
+                with ui.column().classes("gap-2"):
+                    ui.label(
+                        "The Open mulTiwavelength Transient Event Repository"
+                    ).classes("text-h3 text-weight-medium")
+                    ui.label(
+                        "Search the catalog below, or jump straight to a "
+                        "transient with photometry."
+                    ).classes("text-subtitle1 text-grey-7")
+                    ui.button(
+                        "View Random Transient",
+                        icon="shuffle",
+                        on_click=go_to_random_transient,
+                    ).props("unelevated").classes("q-mt-sm").tooltip(
+                        "Go to a random transient that has photometry"
+                    )
 
-        ui.button(
-            "View Random Transient",
-            icon="shuffle",
-            on_click=go_to_random_transient,
-        ).tooltip("Go to a random transient that has photometry")
-            
-        # Display the initial
-        with ui.grid(rows="40px auto").classes("w-full") as grid:            
-            ui.label(
-                "Simple Search Form"
-            ).classes("text-h4")
-            partial_show_form()
+        ui.label("Simple Search Form").classes("text-h4 q-mt-md")
+        partial_show_form()
 
-        ui.label("Search Results").classes("text-h4")
+        ui.label("Search Results").classes("text-h4 q-mt-md")
         post_table([]) # start with an empty results table
 
         ui.button(
