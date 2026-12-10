@@ -1203,8 +1203,7 @@ async def transient_subpage(transient_default_name:str):
                             Single-temperature blackbody fits to each epoch
                             (corrected for Milky Way dust, and for host dust
                             if selected), shown in the rest frame using the default
-                            redshift and Planck18. By default only epochs
-                            with both UV and optical/IR detections are fit.
+                            redshift and Planck18. 
                             Points with open markers may not be host
                             subtracted. Click a legend entry to show or hide
                             an epoch.
