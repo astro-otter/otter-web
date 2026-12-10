@@ -6,7 +6,8 @@ import logging
 import datetime
 from typing import List
 
-from nicegui import ui, events
+from nicegui import ui, events, context
+from urllib.parse import quote
 from ..theme import frame
 from ..config import API_URL, WEB_BASE_URL
 from ..models import TransientRead
@@ -130,6 +131,12 @@ def _post_table(events:List[dict]) -> None:
             ":format":"value => (value != '0001-01-01T00:00:00') ? new Date(value).toLocaleString('default', {year: 'numeric', month: 'long', day: 'numeric'}) : 'No Date'"},
     ]
 
+    # prefix for the name links (so users can right click -> open in new tab)
+    request = context.client.request
+    prefix = (
+        request.headers.get('X-Forwarded-Prefix', '')
+        + request.scope.get('root_path', '')
+    ) if request is not None else ''
     rows = []
     for i, event_json in enumerate(events):
         event = TransientRead(**event_json)
@@ -154,6 +161,9 @@ def _post_table(events:List[dict]) -> None:
             {
                 "id": f"{i}",
                 "name": event.name.default_name,
+                "url": prefix + os.path.join(
+                    WEB_BASE_URL, 'transient', quote(event.name.default_name)
+                ),
                 "class": default_class if default_class is not None else "Unknown Class",
                 "ra": coord_string.split(" ")[0],
                 "dec": coord_string.split(" ")[1],
@@ -178,12 +188,15 @@ def _post_table(events:List[dict]) -> None:
     )
 
     table.add_slot(
-        'body-cell-title',
-        r'<td><a :href="props.row.url">{{ props.row.title }}</a></td>'
+        'body-cell-name',
+        r'''<q-td :props="props">
+            <a :href="props.row.url" @click.stop class="text-primary"
+               style="text-decoration: underline">{{ props.row.name }}</a>
+        </q-td>'''
     )
     table.on(
         'rowClick',
-        _row_click_navigate 
+        partial(_row_click_navigate, open_new_tab=False)
     )
 
 async def _row_click_navigate(e, open_new_tab=True):
