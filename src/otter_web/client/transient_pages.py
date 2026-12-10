@@ -14,7 +14,7 @@ from astropy.time import Time
 from dustmaps.sfd import SFDWebQuery
 
 from ..theme import frame
-from ..config import WEB_BASE_URL
+from ..config import WEB_BASE_URL, PRIVATE_DATADIR
 from .search_util import db
 
 from otter.exceptions import FailedQueryError
@@ -632,7 +632,16 @@ async def transient_subpage(transient_default_name:str):
     global MAX_T
 
     logger.info("Loading metadata...")
-    dataset = (await run.io_bound(db.query, names=transient_default_name))[0]
+    # query_private merges in json files from the configured local datadir. It
+    # is off unless OTTER_PRIVATE_DATADIR is set, because it reads the
+    # filesystem and merges Transients, which is dev-only behavior.
+    dataset = (
+        await run.io_bound(
+            db.query,
+            names=transient_default_name,
+            query_private=PRIVATE_DATADIR is not None,
+        )
+    )[0]
     json_data = json.dumps(dict(dataset), indent=4)
 
     obs_types = {
