@@ -198,3 +198,34 @@ def test_python_snippet_runs():
     ns = {}
     exec(code, ns)
     assert np.isfinite(ns["flux_density_4p8e14"]).any()
+
+
+def test_fit_selection_excludes_bands():
+    df = ru.prepare_data(_fake_phot(), ref_mjd=60000)
+    bands = ru.summarize_bands(df)
+    # light curve: plotted bands minus excluded ones
+    sel = ru.fit_selection(df, "lightcurve", ["r", "g", "L"], excluded=["g"])
+    assert set(sel.band) == {"r", "L"}
+    # SED: the epoch window minus excluded ones
+    sel = ru.fit_selection(df, "sed", [], epoch=5, window=1, excluded=["L"])
+    assert set(sel.band) == {"r", "g"} and len(sel) == 2
+    # "fit only radio" excludes every non-radio band
+    assert ru.bands_outside(bands, {"radio"}) == ["g", "r"]
+    sel = ru.fit_selection(df, "sed", [], epoch=5, window=1, excluded=ru.bands_outside(bands, {"radio"}))
+    assert set(sel.band) == {"L"}
+
+
+def test_data_epochs_groups_observations():
+    df = pd.DataFrame(dict(phase=[1.0, 1.2, 1.4, 50, 51, 52, 53, 200, 400], upperlimit=False))
+    df.loc[8, "upperlimit"] = True
+    epochs = ru.data_epochs(df)
+    assert [e["n"] for e in epochs] == [3, 4]  # the lone 200 d point is dropped
+    for e, (lo, hi) in zip(epochs, [(1.0, 1.4), (50, 53)]):
+        assert e["epoch"] - e["window"] <= lo and hi <= e["epoch"] + e["window"]
+
+
+def test_data_epochs_do_not_chain():
+    """Regular monitoring must not merge into one huge epoch."""
+    df = pd.DataFrame(dict(phase=np.arange(700, 2200, 50.0), upperlimit=False))
+    for e in ru.data_epochs(df, min_points=1):
+        assert e["window"] <= 0.1 * e["epoch"]

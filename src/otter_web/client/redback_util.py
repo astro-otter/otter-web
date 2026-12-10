@@ -641,6 +641,50 @@ def sed_window(df, epoch, width):
     return df[np.abs(df.phase - epoch) <= width]
 
 
+OBS_TYPE_LABELS = {"radio": "Radio", "uvoir": "UV/optical/IR", "xray": "X-ray"}
+
+
+def fit_selection(df, view, plotted_bands, epoch=None, window=None, excluded=()):
+    """The rows of df a fit uses: the plotted bands (light curve) or the
+    points within the epoch window (SED), minus any excluded bands."""
+    if view == "lightcurve":
+        sel = df[df.band.isin(list(plotted_bands))]
+    else:
+        sel = sed_window(df, epoch, window)
+    return sel[~sel.band.isin(set(excluded))]
+
+
+def data_epochs(df, frac=0.1, min_width=1.0, min_points=2):
+    """Group detections into observing epochs for the SED view.
+
+    Sorted phases are split so that no group spans more than
+    max(min_width, frac * |phase of its first point|). Returns a list of dicts (epoch, window,
+    n) for groups with at least min_points detections, sorted by phase;
+    epoch +/- window covers every point in the group.
+    """
+    det = np.sort(df.loc[~df.upperlimit, "phase"].to_numpy(float))
+    groups, start = [], 0
+    for i in range(1, len(det) + 1):
+        if i == len(det) or det[i] - det[start] > max(min_width, frac * abs(det[start])):
+            groups.append(det[start:i])
+            start = i
+    out = []
+    for g in groups:
+        if len(g) >= min_points:
+            epoch = float(np.median(g))
+            window = max(float(max(epoch - g.min(), g.max() - epoch)), 0.5)
+            out.append(dict(epoch=round(epoch, 2), window=round(window * 1.01 + 0.01, 2), n=len(g)))
+    return out
+
+
+def bands_outside(bands, obs_types):
+    """Bands (from summarize_bands) whose obs_type is not in obs_types; used
+    to fit only e.g. the radio data."""
+    if bands is None or len(bands) == 0:
+        return []
+    return sorted(bands[~bands.obs_type.isin(set(obs_types))].band)
+
+
 # ---------------------------------------------------------------------------
 # fitting
 # ---------------------------------------------------------------------------
