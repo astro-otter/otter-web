@@ -7,7 +7,10 @@ from datetime import datetime
 import logging
 from copy import deepcopy
 
+import numpy as np
 import pandas as pd
+
+from plotly import graph_objects as go
 
 from ..config import vetting_password, unrestricted_page_routes, otterpath, API_URL, WEB_BASE_URL
 from ..theme import frame
@@ -137,6 +140,124 @@ def vetting() -> None:
         with ui.column().classes('bottom items-center'):
             ui.button(on_click=logout, icon='logout').props('outline round')
 
+def _spectrum_summary(spec, idx):
+    """
+    Build a one line human readable description of a single spectrum for the
+    picker dropdown. Falls back gracefully so we never show "None" to a vetter.
+    """
+    bits = []
+
+    date = spec.get("date")
+    if date is not None:
+        date_format = spec.get("date_format", "")
+        bits.append(f"{date} ({date_format})" if date_format else f"{date}")
+
+    for key in ["telescope", "instrument"]:
+        val = spec.get(key)
+        if val:
+            bits.append(str(val))
+
+    if len(bits) == 0:
+        bits.append(f"spectrum {idx + 1}")
+
+    npoints = len(spec.get("wavelength") or [])
+    bits.append(f"{npoints} pts")
+
+    return f"[{idx + 1}] " + " | ".join(bits)
+
+
+def _unit_warning(spec):
+    """
+    Return a warning string if the wavelength units of this spectrum were
+    guessed rather than read from the file, otherwise None.
+
+    This is the whole point of plotting during vetting: a mislabeled unit is
+    almost impossible to catch in raw JSON but obvious on a plot, since the
+    features of a UVOIR spectrum sit at well known wavelengths.
+    """
+    origin = spec.get("wavelength_units_origin")
+    units = spec.get("wavelength_units", "?")
+
+    if origin == "inferred":
+        regime = spec.get("wavelength_regime")
+        regime_str = f" from the stated '{regime}' regime" if regime else ""
+        return (
+            f"The wavelength units ({units}) were INFERRED{regime_str},"
+            + " not read from the file. Please confirm they look right on the"
+            + " plot before approving, and correct them in the editor below if"
+            + " they do not."
+        )
+
+    if origin is None:
+        return (
+            "This spectrum does not record where its wavelength units"
+            + f" ({units}) came from. Please sanity check the plot."
+        )
+
+    return None
+
+
+def plot_spectrum_preview(spectra, plot, idx=0):
+    """
+    Draw one spectrum from a vetting document into an existing ui.plotly element.
+
+    Deliberately draws a LINE rather than error bars: a spectrum is a dense
+    continuum of ~1000 points and error bars would hide exactly the features a
+    vetter needs to see.
+    """
+    try:
+        fig = go.Figure()
+
+        if not spectra or idx >= len(spectra):
+            plot.figure = fig
+            plot.update()
+            return
+
+        spec = spectra[idx]
+
+        wave = np.asarray(spec.get("wavelength") or [], dtype=float)
+        flux = np.asarray(spec.get("flux") or [], dtype=float)
+
+        if len(wave) == 0 or len(wave) != len(flux):
+            logger_msg = (
+                f"Spectrum {idx} has {len(wave)} wavelengths and {len(flux)}"
+                + " fluxes, refusing to plot it."
+            )
+            log.warning(logger_msg)
+            fig.update_layout(
+                title="This spectrum's wavelength and flux arrays do not match!"
+            )
+            plot.figure = fig
+            plot.update()
+            return
+
+        fig.add_scatter(
+            x=wave,
+            y=flux,
+            mode="lines",
+            name=_spectrum_summary(spec, idx),
+            line=dict(width=1),
+        )
+
+        wave_units = spec.get("wavelength_units", "unknown")
+        flux_units = spec.get("flux_units", "unknown")
+
+        fig.update_layout(
+            dict(
+                xaxis=dict(title=f"Wavelength [{wave_units}]"),
+                yaxis=dict(title=f"Flux [{flux_units}]"),
+            ),
+            showlegend=False,
+            margin=dict(l=60, r=20, t=30, b=50),
+        )
+
+        plot.figure = fig
+        plot.update()
+
+    except Exception as e:
+        log.error(f"Error plotting spectrum {idx}: {e}", exc_info=True)
+
+
 @ui.page(os.path.join(WEB_BASE_URL, "vetting/{dataset_id}"))
 def vetting_subpage(dataset_id):
 
@@ -189,6 +310,50 @@ If you have major changes, please contact the uploader via the information below
 """
 
         ui.restructured_text(msg)
+
+        # if this dataset carries spectra, show them as plots. A vetter cannot
+        # meaningfully check a 1000 element wavelength array in the JSON editor,
+        # and wrong wavelength units are the most likely error in an upload.
+        spectra = transient_to_approve.get("spectra") or []
+
+        if len(spectra) > 0:
+            ui.label(
+                f"Spectra ({len(spectra)})"
+            ).classes("text-h5")
+
+            warnings = {
+                i: _unit_warning(s) for i, s in enumerate(spectra)
+            }
+            if any(w is not None for w in warnings.values()):
+                n_flagged = len([w for w in warnings.values() if w is not None])
+                ui.label(
+                    f"{n_flagged} of these {len(spectra)} spectra need their"
+                    + " wavelength units confirmed."
+                ).classes("text-negative")
+
+            spec_plot = ui.plotly(go.Figure()).classes("w-full")
+            warning_label = ui.label("").classes("text-negative")
+
+            def show_spectrum(idx):
+                idx = int(idx)
+                plot_spectrum_preview(spectra, spec_plot, idx)
+                warning_label.set_text(warnings.get(idx) or "")
+
+            options = {
+                i: _spectrum_summary(s, i) for i, s in enumerate(spectra)
+            }
+
+            if len(spectra) > 1:
+                ui.select(
+                    options,
+                    value=0,
+                    label="Which spectrum to show",
+                    on_change=lambda e: show_spectrum(e.value),
+                ).classes("w-full")
+
+            # draw the first one immediately so the vetter sees something
+            show_spectrum(0)
+
         editor = ui.json_editor(
             {'content': {'json': transient_to_approve}},
         ).classes('w-full')

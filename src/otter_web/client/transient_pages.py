@@ -557,6 +557,173 @@ async def _fill_ebv(table, coord):
             row["val"] = ebv
     table.update()
 
+def _load_spec(transient):
+    """
+    Pull the spectra for this transient, or None when it has none.
+
+    Returns one row per spectrum with the wavelength/flux arrays in cells, which
+    is what plot_spectra expects. Kept separate from _load_phot so a failure in
+    one does not take out the other.
+    """
+    try:
+        return transient.clean_spectra(
+            wave_unit="Angstrom",
+            date_unit="mjd",
+        )
+    except FailedQueryError:
+        return None
+    except Exception as e:
+        # a bad spectrum should not stop the rest of the page rendering
+        logger.error(f"Could not load spectra: {e}", exc_info=True)
+        return None
+
+
+def _spectrum_trace_label(row):
+    """
+    Build a legend label like "+12.0 d | SOAR | Goodman", degrading gracefully
+    so we never render the word "None" to a user.
+    """
+    bits = []
+
+    phase = row.get("phase")
+    if phase is not None and np.isfinite(phase):
+        frame_tag = "rest" if row.get("rest_frame") else "obs"
+        bits.append(f"{phase:+.1f} d ({frame_tag})")
+    else:
+        date = row.get("converted_date")
+        if date is not None and not pd.isna(date):
+            bits.append(f"MJD {float(date):.2f}")
+
+    for key in ["telescope", "instrument"]:
+        val = row.get(key)
+        if val is not None and not pd.isna(val) and str(val) != "":
+            bits.append(str(val))
+
+    if len(bits) == 0:
+        return "spectrum"
+
+    return " | ".join(bits)
+
+
+def plot_spectra_panel(spec, plot, normalize=True, offset_step=0.0, show_err=False):
+    """
+    Draw every spectrum for this transient on one plotly figure.
+
+    `normalize` defaults to True on purpose: absolutely calibrated and
+    continuum normalized spectra differ by many orders of magnitude, so an
+    un-normalized overlay of both is unreadable. Each spectrum is divided by its
+    own median instead, which preserves the line features that matter.
+
+    Spectra are drawn as LINES, not errorbar points. A spectrum is a dense
+    continuum of order a thousand points and error bars would bury the features;
+    `show_err` opts into a shaded band instead.
+    """
+    try:
+        fig = go.Figure()
+
+        if spec is None or len(spec) == 0:
+            plot.figure = fig
+            plot.update()
+            return
+
+        # oldest first, so the legend reads in time order
+        if "phase" in spec and np.isfinite(spec.phase).any():
+            spec = spec.sort_values("phase", na_position="last")
+        elif "converted_date" in spec:
+            spec = spec.sort_values("converted_date", na_position="last")
+
+        wave_units = "Angstrom"
+        flux_unit_labels = set()
+
+        colors = cycle(mpl.colormaps["viridis"](np.linspace(0, 0.9, 8)))
+
+        for i, (_, row) in enumerate(spec.iterrows()):
+            wave = np.asarray(row["wavelength"], dtype=float)
+            flux = np.asarray(row["flux"], dtype=float)
+
+            if len(wave) == 0 or len(wave) != len(flux):
+                logger.warning(
+                    f"Skipping a spectrum with {len(wave)} wavelengths and"
+                    + f" {len(flux)} fluxes."
+                )
+                continue
+
+            fluxerr = row.get("fluxerr")
+            err = None
+            if fluxerr is not None and not np.isscalar(fluxerr):
+                err = np.asarray(fluxerr, dtype=float)
+                if len(err) != len(flux):
+                    err = None
+
+            scale = 1.0
+            if normalize:
+                median = np.nanmedian(flux)
+                # a median of zero or NaN would turn the whole trace into
+                # NaN/inf, so fall back to leaving it unscaled
+                if np.isfinite(median) and median != 0:
+                    scale = 1.0 / median
+
+            flux = flux * scale + i * offset_step
+            if err is not None:
+                err = err * abs(scale)
+
+            if row.get("converted_wave_unit"):
+                wave_units = row["converted_wave_unit"]
+            if row.get("flux_units"):
+                flux_unit_labels.add(str(row["flux_units"]))
+
+            rgba = next(colors)
+            color = (
+                f"rgb({int(rgba[0]*255)},{int(rgba[1]*255)},{int(rgba[2]*255)})"
+            )
+
+            if show_err and err is not None:
+                fig.add_scatter(
+                    x=np.concatenate([wave, wave[::-1]]),
+                    y=np.concatenate([flux + err, (flux - err)[::-1]]),
+                    fill="toself",
+                    fillcolor=color.replace("rgb", "rgba").replace(")", ",0.2)"),
+                    line=dict(color="rgba(255,255,255,0)"),
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+
+            fig.add_scatter(
+                x=wave,
+                y=flux,
+                mode="lines",
+                line=dict(width=1, color=color),
+                name=_spectrum_trace_label(row),
+            )
+
+        if normalize:
+            ylabel = "Normalized Flux"
+        elif len(flux_unit_labels) == 1:
+            ylabel = f"Flux [{flux_unit_labels.pop()}]"
+        else:
+            # mixed units can't share an axis honestly, so say so
+            ylabel = "Flux [mixed units!]"
+
+        if offset_step:
+            ylabel += " (offset)"
+
+        fig.update_layout(
+            dict(
+                xaxis=dict(title=f"Wavelength [{wave_units}]"),
+                yaxis=dict(title=ylabel),
+            ),
+            autosize=False,
+            margin=dict(l=70, r=20, t=30, b=55),
+        )
+
+        plot.figure = fig
+        plot.update()
+        logger.info("Successfully updated the spectra plot!")
+
+    except Exception as e:
+        logger.error(f"Error in plot_spectra_panel: {e}", exc_info=True)
+
+
 def _load_phot(transient, obs_types, label_map):
     phot_types = {}
     for obs_type, u in obs_types.items():
@@ -695,6 +862,11 @@ async def transient_subpage(transient_default_name:str):
                 ui.spinner(size="lg")
                 ui.label("Loading photometry...")
 
+        with ui.column().classes("w-full") as spec_container:
+            with ui.row().classes("items-center"):
+                ui.spinner(size="lg")
+                ui.label("Loading spectra...")
+
     # send the page to the browser, then do the slow work in background threads
     try:
         await context.client.connected(timeout=30)
@@ -710,6 +882,12 @@ async def transient_subpage(transient_default_name:str):
             _load_phot, dataset, obs_types, label_map
         )
     logger.info(f"Loading the photometry took {time.time()-start}s")
+
+    start = time.time()
+    logger.info("Loading spectra...")
+    with suppress_logger(logger):
+        spec = await run.io_bound(_load_spec, dataset)
+    logger.info(f"Loading the spectra took {time.time()-start}s")
 
     hasphot = len(phot_types) > 0
 
@@ -912,4 +1090,128 @@ async def transient_subpage(transient_default_name:str):
                     with ui.item():
                         ui.link(bibcode, f"{ADS_BASE_URL}{bibcode}")
 
-        logger.info("Successfully load the page!")
+    hasspec = spec is not None and len(spec) > 0
+
+    spec_container.clear()
+    with spec_container:
+        if not hasspec:
+            ui.label("No spectra available for this transient.")
+
+        else:
+            ui.label("Spectra").classes("text-h4")
+
+            n_spec = len(spec)
+            ui.label(
+                f"{n_spec} spectr{'um' if n_spec == 1 else 'a'} for this"
+                + " transient."
+            )
+
+            spec_plot = ui.plotly(go.Figure()).classes("w-full")
+
+            def redraw():
+                plot_spectra_panel(
+                    spec,
+                    spec_plot,
+                    normalize=bool(normalize_toggle.value),
+                    offset_step=float(offset_input.value or 0.0),
+                    show_err=bool(err_toggle.value),
+                )
+
+            with ui.row().classes("items-center"):
+                normalize_toggle = ui.checkbox(
+                    "Normalize each spectrum",
+                    value=True,
+                    on_change=lambda e: redraw(),
+                )
+
+                offset_input = ui.number(
+                    label="Offset between spectra",
+                    value=0.0,
+                    step=0.5,
+                    on_change=lambda e: redraw(),
+                )
+
+                err_toggle = ui.checkbox(
+                    "Show uncertainties",
+                    value=False,
+                    on_change=lambda e: redraw(),
+                )
+
+            ui.restructured_text(
+                """
+*Normalization* divides each spectrum by its own median, which is on by default
+because absolutely calibrated and continuum normalized spectra differ by orders
+of magnitude and cannot otherwise be shown together. Turn it off to see the
+stored flux values. Use *offset* to stack the spectra vertically.
+"""
+            )
+
+            redraw()
+
+            # download the cleaned spectra, matching the photometry button. The
+            # arrays are expanded to one row per datapoint so the csv is usable.
+            def download_spectra():
+                frames = []
+                for i, (_, row) in enumerate(spec.iterrows()):
+                    frame_i = pd.DataFrame(
+                        {
+                            "spectrum_index": i,
+                            "wavelength": np.asarray(row["wavelength"]),
+                            "flux": np.asarray(row["flux"]),
+                        }
+                    )
+                    fluxerr = row.get("fluxerr")
+                    if fluxerr is not None and not np.isscalar(fluxerr):
+                        err = np.asarray(fluxerr)
+                        if len(err) == len(frame_i):
+                            frame_i["fluxerr"] = err
+
+                    for key in [
+                        "converted_wave_unit",
+                        "flux_units",
+                        "converted_date",
+                        "phase",
+                        "rest_frame",
+                        "telescope",
+                        "instrument",
+                    ]:
+                        if key in row:
+                            frame_i[key] = row[key]
+
+                    frames.append(frame_i)
+
+                buf = io.BytesIO()
+                pd.concat(frames, ignore_index=True).to_csv(
+                    buf, index=False, encoding="utf-8"
+                )
+                ui.download(
+                    buf.getvalue(),
+                    f"{transient_default_name}-cleaned-spectra.csv",
+                )
+
+            ui.button(
+                "Download Cleaned Spectra (CSV)",
+                on_click=download_spectra,
+            )
+
+            # spectra sources, mirroring the photometry sources list
+            all_spec_refs = []
+            for ref in spec.reference:
+                if isinstance(ref, list):
+                    all_spec_refs += ref
+                else:
+                    all_spec_refs.append(ref)
+
+            real_bibs = [
+                r for r in np.unique(all_spec_refs)
+                if r not in ALLOWED_NON_BIBS and r != "private"
+            ]
+
+            if len(real_bibs) > 0:
+                ui.label("Spectra Sources:").classes("text-h6")
+                with ui.list().props("dense"):
+                    for bibcode in real_bibs:
+                        with ui.item():
+                            ui.link(bibcode, f"{ADS_BASE_URL}{bibcode}")
+
+    logger.info("Successfully load the page!")
