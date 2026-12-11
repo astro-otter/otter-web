@@ -693,7 +693,7 @@ def _decide(request_id: str, status: str, by: str | None, note: str | None = Non
 
 def approve(request_id: str, by: str | None = None) -> dict:
     """
-    An admin approved the request. otterbot's requests job (every 15 minutes,
+    An admin approved the request. otterbot's requests job (every 4 hours,
     except Mondays, when the weekly run happens) picks up request_approved entries.
     """
     return _decide(request_id, REQUEST_APPROVED, by)
