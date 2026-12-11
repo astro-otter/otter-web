@@ -1138,6 +1138,9 @@ async def transient_subpage(transient_default_name:str):
     controls_classes = "w-full lg:w-[22rem] shrink-0 gap-3"
 
     logger.info("Adding metadata and aladin viewer...")
+    # Aladin's fullscreen mode is position:fixed with no z-index, so the page
+    # header (z-index 2000) and later cards and tabs were drawn over it
+    ui.add_css(".aladin-fullscreen { z-index: 3000 !important; }")
     with frame():
 
         with ui.grid().classes("w-full grid-cols-1 lg:grid-cols-12 gap-6"):
