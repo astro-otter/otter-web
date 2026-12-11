@@ -177,7 +177,7 @@ def plot_lightcurve(phot, obs_label, plot, meta, show_limits=True):
                     type=yaxis_type
                 ),
             ),
-            autosize=False
+            autosize=True
         )
 
         if obs_label == 'UV/Optical/IR':
@@ -272,7 +272,7 @@ def plot_sed(phot, plot, meta, dt=DELTA_T, start_time=MIN_T, end_time=MAX_T, xax
                 ),
                 legend_title_text = "Time Since Discovery",
             ),
-            autosize=False
+            autosize=True
         )
 
         #plot.update_figure(fig)
@@ -646,7 +646,7 @@ def plot_spectra_panel(spec, plot, normalize=True, offset_step=0.0, show_err=Fal
                 xaxis=dict(title=f"Wavelength [{wave_units}]"),
                 yaxis=dict(title=ylabel),
             ),
-            autosize=False,
+            autosize=True,
             margin=dict(l=70, r=20, t=30, b=55),
         )
 
@@ -869,10 +869,8 @@ def plot_blackbody(bb, plot, meta):
                 ),
                 legend_title_text="Time Since Discovery",
             ),
-            # same size as the light curve and SED plots (plotly's default 700 x 450)
-            autosize=False,
-            width=700,
-            height=450,
+            # fill the plot's container
+            autosize=True,
         )
 
         plot.figure = fig
@@ -912,8 +910,8 @@ def plot_blackbody_evolution(bb, plot, meta):
                 title_text=label, type=scale, exponentformat="power", row=i, col=1
             )
         fig.update_xaxes(title_text="Time Since Discovery [days]", row=3, col=1)
-        # same size as the light curve and SED plots (plotly's default 700 x 450)
-        fig.update_layout(autosize=False, width=700, height=800)
+        # fill the plot's container
+        fig.update_layout(autosize=True)
 
         plot.figure = fig
         plot.update()
@@ -927,7 +925,7 @@ async def _add_aladin_viewer(dataset, aladin_container, fov_deg):
 
         with aladin_container:
             aladin_html = f"""
-            <div id="aladin-lite-div" style="width:200px;height:200px;"></div>
+            <div id="aladin-lite-div" style="width:320px;height:320px;"></div>
             """
 
             # First set the HTML content (without script)
@@ -994,14 +992,20 @@ async def transient_subpage(transient_default_name:str):
     fov_arcmin = 1.5
     fov_deg = fov_arcmin / 60
 
+    # plots fill the width of their tab; the height is fixed so the page
+    # doesn't jump around when switching tabs
+    plot_classes = "w-full h-[550px]"
+    # narrow column of controls to the right of each plot
+    controls_classes = "w-full lg:w-72 shrink-0 gap-3"
+
     logger.info("Adding metadata and aladin viewer...")
     with frame():
-        
-        with ui.grid(columns=6):
-            with ui.column().classes("align-left col-span-2"):
-                with ui.row():
-                    ui.label(f'{transient_default_name}').classes("text-h2")
-                with ui.row():
+
+        with ui.grid().classes("w-full grid-cols-1 lg:grid-cols-12 gap-6"):
+            with ui.column().classes("w-full lg:col-span-8"):
+                ui.label(f'{transient_default_name}').classes("text-h3")
+                # the photometry download button is added once photometry loads
+                with ui.row() as phot_download_row:
                     ui.button(
                         "Download Full Dataset (JSON)",
                         on_click=lambda: ui.download(
@@ -1017,32 +1021,39 @@ async def transient_subpage(transient_default_name:str):
                             + "?" + urlencode({"transient": transient_default_name})
                         ),
                     ).props("outline").tooltip("Plot and fit Redback models to this transient's photometry")
-                phot_download_row = ui.row() # filled in once photometry loads
 
-            with ui.column().classes("col-span-3"):
-                ui.element("div")
-                    
-            with ui.column().classes("align-right col-span-1"):
-                aladin_parent = ui.html(sanitize=False)               
-                
+                ui.label('Properties').classes("text-h5")
+                table = generate_property_table(dataset)
+
+            with ui.column().classes("w-full lg:col-span-4 items-center"):
+                aladin_parent = ui.html(sanitize=False)
+
                 asyncio.create_task(_add_aladin_viewer(
                     dataset,
                     aladin_parent,
                     fov_deg
                 ))
-            
-        ui.label(f'Properties').classes("text-h4")
-        table = generate_property_table(dataset)
 
-        with ui.column().classes("w-full") as phot_container:
-            with ui.row().classes("items-center"):
-                ui.spinner(size="lg")
-                ui.label("Loading photometry...")
+        with ui.tabs().classes("w-full").props("align=left") as tabs:
+            lc_tab = ui.tab("Light Curve")
+            sed_tab = ui.tab("SED")
+            bb_tab = ui.tab("Blackbody Fits")
+            spec_tab = ui.tab("Spectra")
 
-        with ui.column().classes("w-full") as spec_container:
-            with ui.row().classes("items-center"):
-                ui.spinner(size="lg")
-                ui.label("Loading spectra...")
+        # keep_alive=False remounts a panel each time it is shown, so plotly
+        # sizes its plot to the visible panel instead of a hidden one
+        with ui.tab_panels(tabs, value=lc_tab, keep_alive=False).classes("w-full"):
+            panels = {}
+            for tab, what in [
+                (lc_tab, "photometry"),
+                (sed_tab, "photometry"),
+                (bb_tab, "photometry"),
+                (spec_tab, "spectra"),
+            ]:
+                with ui.tab_panel(tab) as panels[tab]:
+                    with ui.row().classes("items-center"):
+                        ui.spinner(size="lg")
+                        ui.label(f"Loading {what}...")
 
     # send the page to the browser, then do the slow work in background threads
     try:
@@ -1082,74 +1093,61 @@ async def transient_subpage(transient_default_name:str):
                 )
             )
 
-    phot_container.clear()
-    with phot_container:
-        if not hasphot:
-            ui.label("No photometry available for this transient.")
+    for tab in (lc_tab, sed_tab, bb_tab):
+        panels[tab].clear()
 
-        if hasphot:
-            # ui.label(f'Plots').classes("text-h3")
+    if not hasphot:
+        for tab in (lc_tab, sed_tab, bb_tab):
+            with panels[tab]:
+                ui.label("No photometry available for this transient.")
+        bb_tab.set_visibility(False)
 
-            ambiguous_host_subtraction = "corr_host" not in allphot or np.any(
-                pd.isna(allphot.corr_host) * (allphot.obs_type != "xray")
+    if hasphot:
+        ambiguous_host_subtraction = "corr_host" not in allphot or np.any(
+            pd.isna(allphot.corr_host) * (allphot.obs_type != "xray")
+        )
+
+        if ambiguous_host_subtraction:
+            ui.notification(
+                "WARNING! It is unclear whether some of this photometry is host subtracted! (Open circles)",
+                type = "warning",
+                close_button = True,
+                timeout = None
             )
 
-            if ambiguous_host_subtraction:
-                ui.notification(
-                    "WARNING! It is unclear whether some of this photometry is host subtracted! (Open circles)",
-                    type = "warning",
-                    close_button = True,
-                    timeout = None
-                )
+        # Light curves
+        with panels[lc_tab]:
+            with ui.row().classes("w-full no-wrap gap-6 max-lg:flex-wrap"):
+                plot_lc = ui.plotly(go.Figure()).classes(plot_classes)
 
-            
-            with ui.row().classes('w-full gap-10'):
+                plot_options = list(phot_types.keys())
 
-                ui.label(f'Photometry Plots').classes("text-h4")
-                ui.restructured_text('''
-                    **Note the various types of markers:**
+                def redraw_lc():
+                    plot_lightcurve(
+                        phot_types[plot_toggle.value],
+                        plot_toggle.value,
+                        plot_lc,
+                        dataset,
+                        show_limits=bool(show_limits.value)
+                    )
 
-                    - *Solid Circle*: Data is host subtracted and stored that way.
-                    - *Solid Square*: Data is not host subtracted. We tend to prefer storing data this way to enable users to host subtract as they prefer.
-                    - *Open Circle*: It is unclear whether this data was host subtracted. Please use caution when analyzing it.
-                    - *Downward Triangle*: Upperlimit.
-                ''')
+                with ui.column().classes(controls_classes):
+                    plot_toggle = ui.toggle(
+                        plot_options,
+                        value=plot_options[0],
+                        on_change=lambda e : redraw_lc()
+                    )
 
-                # Light curves
-                with ui.column():
-                    ui.label(f'Light Curves').classes("text-h6")
-                                    
-                    plot_lc = ui.plotly(go.Figure())
+                    if len(plot_options) == 1:
+                        plot_toggle.disable() # we don't want to show it
 
-                    plot_options = list(phot_types.keys())
+                    show_limits = ui.checkbox(
+                        "Show Upperlimits?",
+                        value = True,
+                        on_change = lambda e : redraw_lc()
+                    )
 
                     with ui.row():
-                        plot_toggle = ui.toggle(
-                            plot_options,
-                            value=plot_options[0],
-                            on_change=lambda e : plot_lightcurve(
-                                phot_types[e.value],
-                                e.value,
-                                plot_lc,
-                                dataset
-                            )
-                        )
-
-                        if len(plot_options) == 1:
-                            plot_toggle.disable() # we don't want to show it
-                        
-                        show_limits = ui.checkbox(
-                            "Show Upperlimits?",
-                            value = True,
-                            on_change = lambda e : plot_lightcurve(
-                                phot_types[plot_toggle.value],
-                                plot_toggle.value,
-                                plot_lc,
-                                dataset,
-                                show_limits=bool(e.value)
-                            )
-                        )
-
                         ui.button(
                             "Clear All",
                             on_click = lambda : plot_lightcurve(
@@ -1163,384 +1161,371 @@ async def transient_subpage(transient_default_name:str):
 
                         ui.button(
                             "Plot All",
-                            on_click = lambda : plot_lightcurve(
-                                phot_types[plot_toggle.value],
-                                plot_toggle.value,
-                                plot_lc,
-                                dataset,
-                                show_limits=bool(show_limits.value)
-                            )
+                            on_click = lambda : redraw_lc()
                         )
 
-                        
-                    plot_lightcurve(
-                        phot_types[plot_options[0]],
-                        plot_options[0],
-                        plot_lc,
-                        dataset,
-                        show_limits=bool(show_limits.value)
-                    )                            
-                # SED
-                with ui.column():
-                    ui.label("Spectral Energy Distribution").classes("text-h6")
+                    ui.restructured_text('''
+                        **Markers:**
 
-                    sed_plot = ui.plotly(go.Figure())
+                        - *Solid circle*: host subtracted.
+                        - *Solid square*: not host subtracted (preferred, so you can host subtract as you like).
+                        - *Open circle*: unclear whether host subtracted; use caution.
+                        - *Downward triangle*: upper limit.
+                    ''').classes("text-sm")
 
-                    # settings live on this page, so one visitor's choices
-                    # don't change anyone else's plot
-                    def redraw_sed():
-                        plot_sed(
-                            allphot,
-                            sed_plot,
-                            dataset,
-                            dt=dt_input.value,
-                            start_time=mintime_input.value,
-                            end_time=maxtime_input.value,
-                            xaxis=xaxis_select.value,
-                        )
-
-                    with ui.row():
-                        dt_input = ui.number(
-                            label="dt = ",
-                            value=DELTA_T,
-                            on_change=lambda e : redraw_sed()
-                        )
-                        with dt_input.add_slot("prepend"):
-                            with ui.icon("help"):
-                                ui.tooltip("The delta time to split the data by. This is the time range used when grouping the SED data.")
-                        
-                        mintime_input =  ui.number(
-                            label="Min. Time = ",
-                            value=MIN_T,
-                            on_change=lambda e : redraw_sed()
-                        )
-                        with mintime_input.add_slot("prepend"):
-                            with ui.icon("help"):
-                                ui.tooltip("The minimum time to consider when grouping the dataset.")
-
-                        maxtime_input = ui.number(
-                            label="Max. Time = ",
-                            value=MAX_T,
-                            on_change=lambda e : redraw_sed()
-                        )
-                        with maxtime_input.add_slot("prepend"):
-                            with ui.icon("help"):
-                                ui.tooltip("The maximum time to consider when grouping the dataset.")
-
-                        xaxis_select = ui.select(
-                            ["Observed Frequency [GHz]", "Observed Wavelength [nm]"],
-                            value = XAXIS,
-                            label='x-axis',
-                            on_change=lambda e : redraw_sed()
-                        )
-
-                    redraw_sed()
-
-
-            # Blackbody fits: their own section, off until the user turns them on
-            if label_map["uvoir"] in phot_types:
-                with ui.column().classes("w-full"):
-                    bb_state = {"data": None, "loaded": False, "csv": b""}
-
-                    ui.label("Blackbody Fits").classes("text-h4")
-                    ui.label(
-                        "Fit a single-temperature blackbody to each epoch of UV/optical "
-                        + "photometry to estimate how the temperature, radius and "
-                        + "luminosity change over time."
-                    )
-                    bb_toggle = ui.switch("Show blackbody fits", value=False)
-
-                    with ui.row().classes("items-end") as bb_controls:
-                        bb_epoch_tol = ui.number(
-                            label="Epoch window [days]",
-                            value=BB_DEFAULT_EPOCH_TOL,
-                            min=0.1,
-                            step=0.5,
-                        )
-                        with bb_epoch_tol.add_slot("prepend"):
-                            with ui.icon("help"):
-                                ui.tooltip("Points closer together in time than this are grouped into one epoch and fit together.")
-
-                        bb_t_max = ui.number(
-                            label="Max. temperature [K]",
-                            value=BB_DEFAULT_T_MAX,
-                            min=2000,
-                            step=10000,
-                        )
-                        with bb_t_max.add_slot("prepend"):
-                            with ui.icon("help"):
-                                ui.tooltip("Upper bound on the fitted temperature. Fits that hit this bound are not well constrained.")
-
-                        bb_include_no_uv = ui.checkbox(
-                            "Include epochs without UV data", value=False
-                        )
-
-                    with ui.row().classes("items-end") as bb_host_controls:
-                        bb_host_ext = ui.checkbox(
-                            "Correct for host extinction", value=False
-                        )
-                        bb_host_ebv = ui.number(
-                            label="Host E(B-V) [mag]", value=0.0, min=0, step=0.01
-                        )
-                        with bb_host_ebv.add_slot("prepend"):
-                            with ui.icon("help"):
-                                ui.tooltip("Colour excess from dust in the host galaxy, applied at the host's redshift with the G23 dust law.")
-                        bb_host_rv = ui.number(
-                            label="Host R_V", value=3.1, min=0.5, step=0.1
-                        )
-                        bb_host_ebv.bind_visibility_from(bb_host_ext, "value")
-                        bb_host_rv.bind_visibility_from(bb_host_ext, "value")
-
-                    bb_controls.bind_visibility_from(bb_toggle, "value")
-                    bb_host_controls.bind_visibility_from(bb_toggle, "value")
-
-                    bb_status = ui.label("")
-                    bb_status.bind_visibility_from(bb_toggle, "value")
-
-                    with ui.column().classes("w-full") as bb_plots:
-                        with ui.row().classes("w-full gap-10"):
-                            with ui.column():
-                                ui.label("Blackbody SED Fits").classes("text-h6")
-                                bb_plot = ui.plotly(go.Figure())
-                            with ui.column():
-                                ui.label("Luminosity, Temperature and Radius").classes("text-h6")
-                                bb_evo_plot = ui.plotly(go.Figure())
-                        ui.button(
-                            "Download Blackbody Fits (CSV)",
-                            on_click=lambda: ui.download(
-                                bb_state["csv"],
-                                f"{transient_default_name}-blackbody-fits.csv",
-                            ),
-                        )
-                        ui.restructured_text('''
-                            Single-temperature blackbody fits to each epoch
-                            (corrected for Milky Way dust, and for host dust
-                            if selected), shown in the rest frame using the default
-                            redshift and Planck18. 
-                            Points with open markers may not be host
-                            subtracted. Click a legend entry to show or hide
-                            an epoch.
-                        ''')
-                    bb_plots.set_visibility(False)
-
-                    async def _refresh_bb(*_):
-                        if not bb_toggle.value:
-                            bb_plots.set_visibility(False)
-                            return
-
-                        epoch_tol = bb_epoch_tol.value
-                        t_max = bb_t_max.value
-                        if not epoch_tol or epoch_tol <= 0:
-                            bb_status.set_text("The epoch window must be a positive number of days.")
-                            bb_plots.set_visibility(False)
-                            return
-                        if not t_max or t_max < 2000:
-                            bb_status.set_text("The maximum temperature must be at least 2000 K.")
-                            bb_plots.set_visibility(False)
-                            return
-
-                        # load the photometry the first time only
-                        if not bb_state["loaded"]:
-                            bb_status.set_text("Loading photometry for the blackbody fits...")
-                            with suppress_logger(logger):
-                                bb_state["data"] = await run.io_bound(_load_bb_phot, dataset)
-                            bb_state["loaded"] = True
-
-                        if bb_state["data"] is None:
-                            bb_status.set_text("No blackbody fit available: fits need a redshift and UV/optical detections.")
-                            bb_plots.set_visibility(False)
-                            return
-
-                        host_ebv, host_rv = 0.0, 3.1
-                        if bb_host_ext.value:
-                            host_ebv = bb_host_ebv.value
-                            host_rv = bb_host_rv.value
-                            if host_ebv is None or host_ebv < 0:
-                                bb_status.set_text("The host E(B-V) must be zero or positive.")
-                                bb_plots.set_visibility(False)
-                                return
-                            if not host_rv or host_rv <= 0:
-                                bb_status.set_text("The host R_V must be a positive number.")
-                                bb_plots.set_visibility(False)
-                                return
-
-                        bb_status.set_text("Fitting...")
-                        fit_phot, res = await run.io_bound(
-                            _fit_bb,
-                            bb_state["data"],
-                            float(epoch_tol),
-                            float(t_max),
-                            bool(bb_include_no_uv.value),
-                            float(host_ebv),
-                            float(host_rv),
-                        )
-
-                        if res is None or len(res) == 0:
-                            msg = "No epochs could be fit with these settings."
-                            if not bb_include_no_uv.value:
-                                msg += " Try a larger epoch window, or include epochs without UV data."
-                            bb_status.set_text(msg)
-                            bb_plots.set_visibility(False)
-                            return
-
-                        n_at_max = int(np.sum(np.isclose(res["T"], float(t_max), rtol=1e-3)))
-                        msg = f"Fit {len(res)} epoch(s)."
-                        if n_at_max:
-                            msg += f" {n_at_max} reached the maximum temperature and are not well constrained."
-                        n_skipped = fit_phot.attrs.get("n_host_ext_skipped", 0)
-                        if n_skipped:
-                            msg += f" {n_skipped} point(s) were outside the dust law's range and not host-corrected."
-                        bb_status.set_text(msg)
-
-                        bb_state["csv"] = _bb_results_csv(
-                            res, fit_phot, dataset,
-                            {
-                                "epoch_window_days": float(epoch_tol),
-                                "max_T_K": float(t_max),
-                                "include_epochs_without_uv": bool(bb_include_no_uv.value),
-                                "host_ebv": float(host_ebv),
-                                "host_rv": float(host_rv) if host_ebv else None,
-                                "redshift": bb_state["data"]["z"],
-                                "cosmology": "Planck18",
-                            },
-                        )
-
-                        bb = {**bb_state["data"], "phot": fit_phot, "res": res}
-                        plot_blackbody(bb, bb_plot, dataset)
-                        plot_blackbody_evolution(bb, bb_evo_plot, dataset)
-                        bb_plots.set_visibility(True)
-
-                    bb_toggle.on_value_change(_refresh_bb)
-                    bb_include_no_uv.on_value_change(_refresh_bb)
-                    bb_host_ext.on_value_change(_refresh_bb)
-                    # refit when the user finishes typing, not on every keystroke
-                    for box in (bb_epoch_tol, bb_t_max, bb_host_ebv, bb_host_rv):
-                        box.on("blur", _refresh_bb)
-                        box.on("keydown.enter", _refresh_bb)
+                redraw_lc()
 
             all_phot_refs = []
-            all_phot_hrns = []
-            for ref, hrn in zip(allphot.reference, allphot.human_readable_refs):
+            for ref in allphot.reference:
                 if isinstance(ref, list):
                     all_phot_refs += ref
                 else:
                     all_phot_refs.append(ref)
-                if isinstance(hrn, list):
-                    all_phot_hrns += hrn
-                else:
-                    all_phot_hrns.append(hrn)
 
-            ui.label(f'Photometry Sources:').classes("text-h6")
+            uq_bibs = np.unique(all_phot_refs)
+            with ui.expansion(f"Photometry Sources ({len(uq_bibs)})").classes("w-full"):
+                with ui.list().props('dense'):
+                    for bibcode in uq_bibs:
+                        with ui.item():
+                            ui.link(bibcode, f"{ADS_BASE_URL}{bibcode}")
 
-            uq_bibs, idx = np.unique(all_phot_refs, return_index=True)
-            with ui.list().props('dense'):
-                for bibcode in uq_bibs:
-                    with ui.item():
-                        ui.link(bibcode, f"{ADS_BASE_URL}{bibcode}")
+        # SED
+        with panels[sed_tab]:
+            with ui.row().classes("w-full no-wrap gap-6 max-lg:flex-wrap"):
+                sed_plot = ui.plotly(go.Figure()).classes(plot_classes)
+
+                # settings live on this page, so one visitor's choices
+                # don't change anyone else's plot
+                def redraw_sed():
+                    plot_sed(
+                        allphot,
+                        sed_plot,
+                        dataset,
+                        dt=dt_input.value,
+                        start_time=mintime_input.value,
+                        end_time=maxtime_input.value,
+                        xaxis=xaxis_select.value,
+                    )
+
+                with ui.column().classes(controls_classes):
+                    dt_input = ui.number(
+                        label="dt = ",
+                        value=DELTA_T,
+                        on_change=lambda e : redraw_sed()
+                    ).classes("w-full")
+                    with dt_input.add_slot("prepend"):
+                        with ui.icon("help"):
+                            ui.tooltip("The delta time to split the data by. This is the time range used when grouping the SED data.")
+
+                    mintime_input =  ui.number(
+                        label="Min. Time = ",
+                        value=MIN_T,
+                        on_change=lambda e : redraw_sed()
+                    ).classes("w-full")
+                    with mintime_input.add_slot("prepend"):
+                        with ui.icon("help"):
+                            ui.tooltip("The minimum time to consider when grouping the dataset.")
+
+                    maxtime_input = ui.number(
+                        label="Max. Time = ",
+                        value=MAX_T,
+                        on_change=lambda e : redraw_sed()
+                    ).classes("w-full")
+                    with maxtime_input.add_slot("prepend"):
+                        with ui.icon("help"):
+                            ui.tooltip("The maximum time to consider when grouping the dataset.")
+
+                    xaxis_select = ui.select(
+                        ["Observed Frequency [GHz]", "Observed Wavelength [nm]"],
+                        value = XAXIS,
+                        label='x-axis',
+                        on_change=lambda e : redraw_sed()
+                    ).classes("w-full")
+
+                redraw_sed()
+
+        # Blackbody fits, only for transients with UV/optical photometry
+        if label_map["uvoir"] not in phot_types:
+            bb_tab.set_visibility(False)
+        else:
+            with panels[bb_tab]:
+                bb_state = {"data": None, "loaded": False, "csv": b"", "opened": False}
+
+                ui.label(
+                    "Fit a single-temperature blackbody to each epoch of UV/optical "
+                    + "photometry to estimate how the temperature, radius and "
+                    + "luminosity change over time."
+                )
+
+                with ui.row().classes("items-end"):
+                    bb_epoch_tol = ui.number(
+                        label="Epoch window [days]",
+                        value=BB_DEFAULT_EPOCH_TOL,
+                        min=0.1,
+                        step=0.5,
+                    )
+                    with bb_epoch_tol.add_slot("prepend"):
+                        with ui.icon("help"):
+                            ui.tooltip("Points closer together in time than this are grouped into one epoch and fit together.")
+
+                    bb_t_max = ui.number(
+                        label="Max. temperature [K]",
+                        value=BB_DEFAULT_T_MAX,
+                        min=2000,
+                        step=10000,
+                    )
+                    with bb_t_max.add_slot("prepend"):
+                        with ui.icon("help"):
+                            ui.tooltip("Upper bound on the fitted temperature. Fits that hit this bound are not well constrained.")
+
+                    bb_include_no_uv = ui.checkbox(
+                        "Include epochs without UV data", value=False
+                    )
+
+                    bb_host_ext = ui.checkbox(
+                        "Correct for host extinction", value=False
+                    )
+                    bb_host_ebv = ui.number(
+                        label="Host E(B-V) [mag]", value=0.0, min=0, step=0.01
+                    )
+                    with bb_host_ebv.add_slot("prepend"):
+                        with ui.icon("help"):
+                            ui.tooltip("Colour excess from dust in the host galaxy, applied at the host's redshift with the G23 dust law.")
+                    bb_host_rv = ui.number(
+                        label="Host R_V", value=3.1, min=0.5, step=0.1
+                    )
+                    bb_host_ebv.bind_visibility_from(bb_host_ext, "value")
+                    bb_host_rv.bind_visibility_from(bb_host_ext, "value")
+
+                bb_status = ui.label("")
+
+                with ui.column().classes("w-full") as bb_plots:
+                    with ui.row().classes("w-full no-wrap gap-6 max-lg:flex-wrap"):
+                        with ui.column().classes("w-full lg:w-1/2"):
+                            ui.label("Blackbody SED Fits").classes("text-h6")
+                            bb_plot = ui.plotly(go.Figure()).classes(plot_classes)
+                        with ui.column().classes("w-full lg:w-1/2"):
+                            ui.label("Luminosity, Temperature and Radius").classes("text-h6")
+                            bb_evo_plot = ui.plotly(go.Figure()).classes("w-full h-[800px]")
+                    ui.button(
+                        "Download Blackbody Fits (CSV)",
+                        on_click=lambda: ui.download(
+                            bb_state["csv"],
+                            f"{transient_default_name}-blackbody-fits.csv",
+                        ),
+                    )
+                    ui.restructured_text('''
+                        Single-temperature blackbody fits to each epoch
+                        (corrected for Milky Way dust, and for host dust
+                        if selected), shown in the rest frame using the default
+                        redshift and Planck18.
+                        Points with open markers may not be host
+                        subtracted. Click a legend entry to show or hide
+                        an epoch.
+                    ''')
+                bb_plots.set_visibility(False)
+
+                async def _refresh_bb(*_):
+                    epoch_tol = bb_epoch_tol.value
+                    t_max = bb_t_max.value
+                    if not epoch_tol or epoch_tol <= 0:
+                        bb_status.set_text("The epoch window must be a positive number of days.")
+                        bb_plots.set_visibility(False)
+                        return
+                    if not t_max or t_max < 2000:
+                        bb_status.set_text("The maximum temperature must be at least 2000 K.")
+                        bb_plots.set_visibility(False)
+                        return
+
+                    # load the photometry the first time only
+                    if not bb_state["loaded"]:
+                        bb_status.set_text("Loading photometry for the blackbody fits...")
+                        with suppress_logger(logger):
+                            bb_state["data"] = await run.io_bound(_load_bb_phot, dataset)
+                        bb_state["loaded"] = True
+
+                    if bb_state["data"] is None:
+                        bb_status.set_text("No blackbody fit available: fits need a redshift and UV/optical detections.")
+                        bb_plots.set_visibility(False)
+                        return
+
+                    host_ebv, host_rv = 0.0, 3.1
+                    if bb_host_ext.value:
+                        host_ebv = bb_host_ebv.value
+                        host_rv = bb_host_rv.value
+                        if host_ebv is None or host_ebv < 0:
+                            bb_status.set_text("The host E(B-V) must be zero or positive.")
+                            bb_plots.set_visibility(False)
+                            return
+                        if not host_rv or host_rv <= 0:
+                            bb_status.set_text("The host R_V must be a positive number.")
+                            bb_plots.set_visibility(False)
+                            return
+
+                    bb_status.set_text("Fitting...")
+                    fit_phot, res = await run.io_bound(
+                        _fit_bb,
+                        bb_state["data"],
+                        float(epoch_tol),
+                        float(t_max),
+                        bool(bb_include_no_uv.value),
+                        float(host_ebv),
+                        float(host_rv),
+                    )
+
+                    if res is None or len(res) == 0:
+                        msg = "No epochs could be fit with these settings."
+                        if not bb_include_no_uv.value:
+                            msg += " Try a larger epoch window, or include epochs without UV data."
+                        bb_status.set_text(msg)
+                        bb_plots.set_visibility(False)
+                        return
+
+                    n_at_max = int(np.sum(np.isclose(res["T"], float(t_max), rtol=1e-3)))
+                    msg = f"Fit {len(res)} epoch(s)."
+                    if n_at_max:
+                        msg += f" {n_at_max} reached the maximum temperature and are not well constrained."
+                    n_skipped = fit_phot.attrs.get("n_host_ext_skipped", 0)
+                    if n_skipped:
+                        msg += f" {n_skipped} point(s) were outside the dust law's range and not host-corrected."
+                    bb_status.set_text(msg)
+
+                    bb_state["csv"] = _bb_results_csv(
+                        res, fit_phot, dataset,
+                        {
+                            "epoch_window_days": float(epoch_tol),
+                            "max_T_K": float(t_max),
+                            "include_epochs_without_uv": bool(bb_include_no_uv.value),
+                            "host_ebv": float(host_ebv),
+                            "host_rv": float(host_rv) if host_ebv else None,
+                            "redshift": bb_state["data"]["z"],
+                            "cosmology": "Planck18",
+                        },
+                    )
+
+                    bb = {**bb_state["data"], "phot": fit_phot, "res": res}
+                    plot_blackbody(bb, bb_plot, dataset)
+                    plot_blackbody_evolution(bb, bb_evo_plot, dataset)
+                    bb_plots.set_visibility(True)
+
+                bb_include_no_uv.on_value_change(_refresh_bb)
+                bb_host_ext.on_value_change(_refresh_bb)
+                # refit when the user finishes typing, not on every keystroke
+                for box in (bb_epoch_tol, bb_t_max, bb_host_ebv, bb_host_rv):
+                    box.on("blur", _refresh_bb)
+                    box.on("keydown.enter", _refresh_bb)
+
+                # the fit is slow, so only run it once someone opens the tab
+                async def _open_bb(*_):
+                    if bb_state["opened"] or tabs.value not in (bb_tab, bb_tab._props["name"]):
+                        return
+                    bb_state["opened"] = True
+                    await _refresh_bb()
+
+                tabs.on_value_change(_open_bb)
+                await _open_bb()
 
     hasspec = spec is not None and len(spec) > 0
 
-    spec_container.clear()
-    with spec_container:
+    panels[spec_tab].clear()
+    with panels[spec_tab]:
         if not hasspec:
             ui.label("No spectra available for this transient.")
+            spec_tab.props("disable")
 
         else:
-            ui.label("Spectra").classes("text-h4")
-
             n_spec = len(spec)
-            ui.label(
-                f"{n_spec} spectr{'um' if n_spec == 1 else 'a'} for this"
-                + " transient."
-            )
+            spec_tab._props["label"] = f"Spectra ({n_spec})"
+            spec_tab.update()
 
-            spec_plot = ui.plotly(go.Figure()).classes("w-full")
+            with ui.row().classes("w-full no-wrap gap-6 max-lg:flex-wrap"):
+                spec_plot = ui.plotly(go.Figure()).classes(plot_classes)
 
-            def redraw():
-                plot_spectra_panel(
-                    spec,
-                    spec_plot,
-                    normalize=bool(normalize_toggle.value),
-                    offset_step=float(offset_input.value or 0.0),
-                    show_err=bool(err_toggle.value),
-                )
+                def redraw():
+                    plot_spectra_panel(
+                        spec,
+                        spec_plot,
+                        normalize=bool(normalize_toggle.value),
+                        offset_step=float(offset_input.value or 0.0),
+                        show_err=bool(err_toggle.value),
+                    )
 
-            with ui.row().classes("items-center"):
-                normalize_toggle = ui.checkbox(
-                    "Normalize each spectrum",
-                    value=True,
-                    on_change=lambda e: redraw(),
-                )
+                with ui.column().classes(controls_classes):
+                    normalize_toggle = ui.checkbox(
+                        "Normalize each spectrum",
+                        value=True,
+                        on_change=lambda e: redraw(),
+                    )
 
-                offset_input = ui.number(
-                    label="Offset between spectra",
-                    value=0.0,
-                    step=0.5,
-                    on_change=lambda e: redraw(),
-                )
+                    offset_input = ui.number(
+                        label="Offset between spectra",
+                        value=0.0,
+                        step=0.5,
+                        on_change=lambda e: redraw(),
+                    ).classes("w-full")
 
-                err_toggle = ui.checkbox(
-                    "Show uncertainties",
-                    value=False,
-                    on_change=lambda e: redraw(),
-                )
+                    err_toggle = ui.checkbox(
+                        "Show uncertainties",
+                        value=False,
+                        on_change=lambda e: redraw(),
+                    )
 
-            ui.restructured_text(
-                """
+                    ui.restructured_text(
+                        """
 *Normalization* divides each spectrum by its own median, which is on by default
 because absolutely calibrated and continuum normalized spectra differ by orders
 of magnitude and cannot otherwise be shown together. Turn it off to see the
 stored flux values. Use *offset* to stack the spectra vertically.
 """
-            )
+                    ).classes("text-sm")
 
-            redraw()
+                    # download the cleaned spectra, matching the photometry button. The
+                    # arrays are expanded to one row per datapoint so the csv is usable.
+                    def download_spectra():
+                        frames = []
+                        for i, (_, row) in enumerate(spec.iterrows()):
+                            frame_i = pd.DataFrame(
+                                {
+                                    "spectrum_index": i,
+                                    "wavelength": np.asarray(row["wavelength"]),
+                                    "flux": np.asarray(row["flux"]),
+                                }
+                            )
+                            fluxerr = row.get("fluxerr")
+                            if fluxerr is not None and not np.isscalar(fluxerr):
+                                err = np.asarray(fluxerr)
+                                if len(err) == len(frame_i):
+                                    frame_i["fluxerr"] = err
 
-            # download the cleaned spectra, matching the photometry button. The
-            # arrays are expanded to one row per datapoint so the csv is usable.
-            def download_spectra():
-                frames = []
-                for i, (_, row) in enumerate(spec.iterrows()):
-                    frame_i = pd.DataFrame(
-                        {
-                            "spectrum_index": i,
-                            "wavelength": np.asarray(row["wavelength"]),
-                            "flux": np.asarray(row["flux"]),
-                        }
+                            for key in [
+                                "converted_wave_unit",
+                                "flux_units",
+                                "converted_date",
+                                "phase",
+                                "rest_frame",
+                                "telescope",
+                                "instrument",
+                            ]:
+                                if key in row:
+                                    frame_i[key] = row[key]
+
+                            frames.append(frame_i)
+
+                        buf = io.BytesIO()
+                        pd.concat(frames, ignore_index=True).to_csv(
+                            buf, index=False, encoding="utf-8"
+                        )
+                        ui.download(
+                            buf.getvalue(),
+                            f"{transient_default_name}-cleaned-spectra.csv",
+                        )
+
+                    ui.button(
+                        "Download Cleaned Spectra (CSV)",
+                        on_click=download_spectra,
                     )
-                    fluxerr = row.get("fluxerr")
-                    if fluxerr is not None and not np.isscalar(fluxerr):
-                        err = np.asarray(fluxerr)
-                        if len(err) == len(frame_i):
-                            frame_i["fluxerr"] = err
 
-                    for key in [
-                        "converted_wave_unit",
-                        "flux_units",
-                        "converted_date",
-                        "phase",
-                        "rest_frame",
-                        "telescope",
-                        "instrument",
-                    ]:
-                        if key in row:
-                            frame_i[key] = row[key]
-
-                    frames.append(frame_i)
-
-                buf = io.BytesIO()
-                pd.concat(frames, ignore_index=True).to_csv(
-                    buf, index=False, encoding="utf-8"
-                )
-                ui.download(
-                    buf.getvalue(),
-                    f"{transient_default_name}-cleaned-spectra.csv",
-                )
-
-            ui.button(
-                "Download Cleaned Spectra (CSV)",
-                on_click=download_spectra,
-            )
+                redraw()
 
             # spectra sources, mirroring the photometry sources list
             all_spec_refs = []
@@ -1556,10 +1541,10 @@ stored flux values. Use *offset* to stack the spectra vertically.
             ]
 
             if len(real_bibs) > 0:
-                ui.label("Spectra Sources:").classes("text-h6")
-                with ui.list().props("dense"):
-                    for bibcode in real_bibs:
-                        with ui.item():
-                            ui.link(bibcode, f"{ADS_BASE_URL}{bibcode}")
+                with ui.expansion(f"Spectra Sources ({len(real_bibs)})").classes("w-full"):
+                    with ui.list().props("dense"):
+                        for bibcode in real_bibs:
+                            with ui.item():
+                                ui.link(bibcode, f"{ADS_BASE_URL}{bibcode}")
 
     logger.info("Successfully load the page!")
