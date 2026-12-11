@@ -1,5 +1,6 @@
 import os
 import argparse
+import contextlib
 
 tmpdir = "src/otter_web/tmp"
 if not os.path.exists(tmpdir):
@@ -8,6 +9,7 @@ if not os.path.exists(tmpdir):
 from nicegui import ui, app
 from otter_web.client import *
 from otter_web.config import *
+from otter_web.mcp_server import mcp
 
 import logging
 logging.basicConfig(
@@ -30,6 +32,17 @@ def main():
         args.on_air = os.environ.get("NICEGUI_ON_AIR_TOKEN", True)
 
     app.include_router(API_ROUTER)
+
+    # MCP server for AI agents at /mcp (streamable HTTP)
+    app.routes.extend(mcp.streamable_http_app().routes)
+    mcp_lifespan = contextlib.AsyncExitStack()
+
+    async def start_mcp():
+        await mcp_lifespan.enter_async_context(mcp.session_manager.run())
+
+    app.on_startup(start_mcp)
+    app.on_shutdown(mcp_lifespan.aclose)
+
     ui.add_body_html(
         """<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "cf3a94ec908f4431884ffe8779be7078"}'></script><!-- End Cloudflare Web Analytics -->""",
         shared=True,
