@@ -6,7 +6,7 @@ import logging
 import datetime
 from typing import List
 
-from nicegui import ui, events, context
+from nicegui import ui, events, context, run
 from urllib.parse import quote
 from ..theme import frame
 from ..config import API_URL, WEB_BASE_URL, PRIVATE_DATADIR
@@ -427,18 +427,50 @@ def search_form(search_results, post_table):
         ignore = ["select", "button", "textarea"]
     )
 
-def raw_aql_query(post_table):
+def raw_aql_query(search_results, post_table):
     query = """FOR transient IN transients
     RETURN transient
         """
-        
+
     editor = ui.codemirror(
         value=f"{query}",
         language="AQL",
-        on_change=lambda e : post_table.refresh(
-            [r for r in db.AQLQuery(e.value, rawResults=True)]
-        )
     ).classes("w-full max-w-4xl")
+
+    async def run_query():
+        run_button.props("loading")
+        try:
+            res = await run.io_bound(
+                lambda: list(db.AQLQuery(editor.value, rawResults=True))
+            )
+        except Exception as e:
+            ui.notify(f"The query failed: {e}", type="negative", multi_line=True)
+            return
+        finally:
+            run_button.props(remove="loading")
+
+        # check the results are transients before touching the table, so a
+        # bad query leaves the previous results in place
+        try:
+            for r in res:
+                TransientRead(**r)
+        except Exception as e:
+            logger.info(f"AQL results are not transients: {e}")
+            ui.notify(
+                "The query ran, but the results table can only show whole "
+                + "transients. End the query with RETURN transient.",
+                type="warning",
+                multi_line=True,
+            )
+            return
+
+        post_table.refresh(res)
+        search_results.results = [Transient(r) for r in res]
+        ui.notify(f"Found {len(res)} result(s).")
+
+    run_button = ui.button(
+        "Run Query", icon="play_arrow", on_click=run_query
+    ).classes("justify-self-start")
     
 # Function to switch between forms
 def show_form(selected_form, search_results, post_table, containers=None):
@@ -448,7 +480,7 @@ def show_form(selected_form, search_results, post_table, containers=None):
     if selected_form == 'Search Form':
         search_form(search_results, post_table)
     elif selected_form == 'AQL Query':
-        raw_aql_query(post_table)
+        raw_aql_query(search_results, post_table)
         
 
 def simple_form(search_results, post_table):
