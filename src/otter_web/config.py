@@ -15,6 +15,16 @@ WEB_BASE_URL = "/"
 OTTER_WEB_PUBLIC_URL = os.environ.get("OTTER_WEB_PUBLIC_URL", "https://otter.idies.jhu.edu")
 print(f"The WEB_BASE_URL for the app is set to {WEB_BASE_URL}")
 
+# An optional directory of local OTTER json files to merge into query results,
+# for development only. When this is set, pages construct their Otter with
+# datadir=PRIVATE_DATADIR and query with query_private=True, so data written by
+# Otter.from_csvs(local_outpath=...) shows up on the site without going through
+# the database. Leave it unset in deployment: when it is None the queries are
+# unchanged and nothing touches the filesystem.
+PRIVATE_DATADIR = os.environ.get("OTTER_PRIVATE_DATADIR") or None
+if PRIVATE_DATADIR is not None:
+    print(f"Also reading local private data from {PRIVATE_DATADIR}")
+
 # a hashmap of page routes that are unrestricted. The only one that shouldn't
 # be in here for now is the vetting page
 unrestricted_page_routes = {

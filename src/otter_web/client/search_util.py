@@ -9,7 +9,7 @@ from typing import List
 from nicegui import ui, events, context
 from urllib.parse import quote
 from ..theme import frame
-from ..config import API_URL, WEB_BASE_URL
+from ..config import API_URL, WEB_BASE_URL, PRIVATE_DATADIR
 from ..models import TransientRead
 
 from functools import partialmethod, partial
@@ -20,7 +20,13 @@ from astropy.coordinates import SkyCoord
 from otter import Otter, Transient, util
 
 logger = logging.getLogger(__name__)
-db = Otter(url=API_URL)
+
+# only pass datadir when one was configured, so the default stays exactly as it
+# was (Otter puts its DATADIR in the cwd when datadir is None)
+if PRIVATE_DATADIR is not None:
+    db = Otter(url=API_URL, datadir=PRIVATE_DATADIR)
+else:
+    db = Otter(url=API_URL)
 
 class SearchInput:
 
