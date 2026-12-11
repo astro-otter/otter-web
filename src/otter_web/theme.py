@@ -14,6 +14,26 @@ def frame(drawer=None):
     )
     ui.query(".body--light").style(f"background-color: #eff3f8")
 
+    # Plotly draws with a light template no matter the page theme, and dark mode
+    # is only known in the browser, so restyle the plots for dark mode here
+    ui.add_css("""
+        .body--dark .js-plotly-plot .main-svg { background: transparent !important; }
+        .body--dark .js-plotly-plot .bglayer .bg,
+        .body--dark .js-plotly-plot .legend .bg { fill: #1e1e1e !important; }
+        .body--dark .js-plotly-plot .xtick text,
+        .body--dark .js-plotly-plot .ytick text,
+        .body--dark .js-plotly-plot .g-xtitle text,
+        .body--dark .js-plotly-plot .g-ytitle text,
+        .body--dark .js-plotly-plot [class^="g-x"][class$="title"] text,
+        .body--dark .js-plotly-plot [class^="g-y"][class$="title"] text,
+        .body--dark .js-plotly-plot .legendtext,
+        .body--dark .js-plotly-plot .legendtitletext,
+        .body--dark .js-plotly-plot .gtitle { fill: #e0e0e0 !important; }
+        .body--dark .js-plotly-plot .gridlayer path,
+        .body--dark .js-plotly-plot .zerolinelayer path { stroke: #3a3a3a !important; }
+        .body--dark .js-plotly-plot .modebar-btn path { fill: #9e9e9e !important; }
+    """)
+
     def _toggle_dark(*args):
         dark.toggle()
 
