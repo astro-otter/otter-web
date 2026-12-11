@@ -1111,7 +1111,7 @@ async def transient_subpage(transient_default_name:str):
     # doesn't jump around when switching tabs
     plot_classes = "w-full h-[550px]"
     # narrow column of controls to the right of each plot
-    controls_classes = "w-full lg:w-72 shrink-0 gap-3"
+    controls_classes = "w-full lg:w-[22rem] shrink-0 gap-3"
 
     logger.info("Adding metadata and aladin viewer...")
     with frame():
