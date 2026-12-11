@@ -519,6 +519,69 @@ def generate_property_table(meta):
 
     return table
 
+def _ref_links(refs):
+    """References as html, ADS links for bibcodes and plain text otherwise."""
+    out = []
+    for val in np.unique(_parse_references(refs)):
+        if val in ALLOWED_NON_BIBS:
+            out.append(val)
+        else:
+            out.append(f"<u><a href={ADS_BASE_URL+val}>{val}</a></u>")
+    return "; ".join(out)
+
+def generate_host_card(meta, max_hosts=3):
+    """
+    A card with the host galaxy information stored in OTTER, if any. Reads the
+    raw host entries rather than Transient.get_host(), which needs optional
+    dependencies and skips hosts without coordinates.
+    """
+    from astropy.coordinates import SkyCoord
+
+    hosts = meta["host"] if "host" in meta else []
+
+    with ui.card().classes("w-full"):
+        ui.label("Host Galaxy").classes("text-h6")
+
+        if not hosts:
+            ui.label("No host galaxy information in OTTER.")
+            return
+
+        for i, h in enumerate(hosts[:max_hosts]):
+            if i > 0:
+                ui.separator()
+
+            rows = []
+            if h.get("host_name"):
+                rows.append(("Name", h["host_name"]))
+
+            if h.get("host_ra") is not None and h.get("host_dec") is not None:
+                try:
+                    host_coord = SkyCoord(
+                        h["host_ra"], h["host_dec"],
+                        unit=(h["host_ra_units"], h["host_dec_units"])
+                    )
+                    rows.append((
+                        "Coordinate",
+                        host_coord.to_string("hmsdms", precision=2)
+                        + f" ({host_coord.to_string('decimal', precision=4)})"
+                    ))
+                    offset = meta.get_skycoord().separation(host_coord).arcsec
+                    rows.append(("Offset", f"{offset:.2f}″"))
+                except Exception as e:
+                    logger.warning(f"Could not parse the host coordinates: {e}")
+
+            if h.get("host_z") is not None:
+                rows.append(("Redshift", str(h["host_z"])))
+            if h.get("host_type"):
+                rows.append(("Type", h["host_type"]))
+            if h.get("reference"):
+                rows.append(("References", _ref_links(h["reference"])))
+
+            with ui.grid(columns="auto 1fr").classes("gap-x-4 gap-y-1 text-sm w-full"):
+                for prop, val in rows:
+                    ui.label(prop).classes("font-medium")
+                    ui.html(val, sanitize=False).classes("break-words min-w-0")
+
 # dustmaps' web query has no request timeout, so a hung call can tie up its thread
 # for minutes. Give it its own small pool so it can't starve the shared one.
 _SFD_POOL = ThreadPoolExecutor(max_workers=2)
@@ -1082,6 +1145,8 @@ async def transient_subpage(transient_default_name:str):
                     aladin_parent,
                     fov_deg
                 ))
+
+                generate_host_card(dataset)
 
         with ui.tabs().classes("w-full").props("align=left") as tabs:
             lc_tab = ui.tab("Light Curve")
