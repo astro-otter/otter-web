@@ -74,115 +74,162 @@ def _derive_marker(row):
 
     return base_marker
         
-def plot_lightcurve(phot, obs_label, plot, meta, show_limits=True):
+ALL_LABEL = "All"
+REGIME_NAMES = {'radio': 'Radio', 'uvoir': 'UV/Optical/IR', 'xray': 'X-Ray'}
+LC_LABELS = {
+    # label: (y axis title, y axis type)
+    'Radio': ('Flux Density [mJy]', "log"),
+    'UV/Optical/IR': ('AB Magnitude', "linear"),
+    'X-Ray': ('Flux Density [uJy]', "log"),
+    ALL_LABEL: ('Flux Density [mJy]', "log"),
+}
 
-    logger.info(f"plot_sed called: phot type={type(phot)}, phot len={len(phot) if phot is not None else 'None'}")
+def _lc_reference_mjd(phot, meta):
+    """
+    The time zero for the light curve: the discovery date, else 10 days
+    before the first detection (or first point, if there are only limits).
+    """
+    disc_date = meta.get_discovery_date()
+    if disc_date is not None:
+        return disc_date.mjd
+
+    if np.all(phot.upperlimit):
+        first = phot.converted_date.min()
+    else:
+        first = phot[~phot.upperlimit].converted_date.min()
+    return Time(first, format="iso").mjd - 10
+
+def plot_lightcurve(phot, obs_label, plot, meta, show_limits=True,
+                    offset_step=0.0, log_x=False):
+    """
+    Plot the light curve for one wavelength regime (or "All").
+
+    offset_step shifts band i by i*offset_step: in magnitudes on a magnitude
+    axis, or by a factor of 10**(i*offset_step) on a log flux axis.
+
+    log_x plots against days since the reference date on a log axis, which
+    drops points at or before that date. Returns how many points were dropped.
+    """
+
+    logger.info(f"plot_lightcurve called: phot type={type(phot)}, phot len={len(phot) if phot is not None else 'None'}")
 
     if len(phot) == 0:
         for trace in plot.figure.data:
             trace.visible = 'legendonly'
         plot.update()
-        return
+        return 0
 
+    n_dropped = 0
     try:
         plot.figure.data = []
         plot.update()
         fig = plot.figure
 
-        cmap = mpl.colormaps['jet']
-        n_lines = len(phot.filter_name.unique())
-        colors = cmap(np.linspace(0, 1, n_lines))
+        if obs_label not in LC_LABELS:
+            raise ValueError('Invalid plot label!')
+        ylabel, yaxis_type = LC_LABELS[obs_label]
 
-        for (band, grp_all), c in zip(phot.groupby('filter_name'), colors):
+        t0 = _lc_reference_mjd(phot, meta)
+
+        # "All" mixes regimes, so group by regime as well as filter
+        if obs_label == ALL_LABEL:
+            groups = list(phot.groupby(['obs_type', 'filter_name']))
+        else:
+            groups = [
+                ((None, band), grp) for band, grp in phot.groupby('filter_name')
+            ]
+
+        cmap = mpl.colormaps['jet']
+        colors = cmap(np.linspace(0, 1, len(groups)))
+
+        for i, (((obs_type, band), grp_all), c) in enumerate(zip(groups, colors)):
 
             # make an approximate cut on "SNR" (really just flux/flux_err)
-
-            if obs_label == 'UV/Optical/IR': 
+            if obs_label == 'UV/Optical/IR' or obs_type == 'uvoir':
                 grp = grp_all[grp_all.converted_flux/grp_all.converted_flux_err > SNR_THRESHOLD]
             else:
                 grp = grp_all
-
-            #logger.info(f"{band}: {len(grp)} points")
 
             # filter out upperlimits if show_limits is false
             if not show_limits:
                 grp = grp[~grp.upperlimit]
 
+            if log_x:
+                x = Time(grp.converted_date.astype(str).tolist(), format="iso").mjd - t0
+                keep = x > 0
+                n_dropped += int(np.sum(~keep))
+                grp = grp[keep]
+                x = x[keep]
+            else:
+                x = grp.converted_date
+
+            if len(grp) == 0:
+                continue
+
+            flux = grp.converted_flux.astype(float)
+            name = band
+            shift = i * offset_step
+            if shift:
+                if yaxis_type == "log":
+                    flux = flux * 10**shift
+                    name = f"{band} ×10^{shift:g}"
+                else:
+                    flux = flux + shift
+                    name = f"{band} {shift:+g}"
+
+            legend = {}
+            if obs_type is not None:
+                legend = dict(
+                    legendgroup=obs_type,
+                    legendgrouptitle_text=REGIME_NAMES.get(obs_type, obs_type),
+                )
+
             markers = grp.apply(_derive_marker, axis=1)
 
-            flux_err = grp.apply(
-                lambda row : None if row.upperlimit else row.converted_flux_err,
-                axis = 1
-            )
-
             fig.add_scatter(
-                x = grp.converted_date,
-                y = grp.converted_flux.astype(float),
-                #error_y = dict(array=flux_err.astype(float)),
-                name = band,
+                x = x,
+                y = flux,
+                name = name,
                 marker = dict(
                     color=mpl.colors.to_hex(c),
                     symbol=markers.tolist(),
                     size=10
                 ),
                 mode = 'markers',
-                customdata = grp[["telescope", "filter_name", "human_readable_refs"]].values,
-                hovertemplate = """
-                <b>Date: %{x}<br>
-                Flux: %{y}</b><br>
-                Telescope: %{customdata[0]}<br>
-                Filter: %{customdata[1]}<br>
-                Source: %{customdata[2]}<br>
-                """
+                # the unshifted flux goes in customdata so the hover is honest
+                customdata = grp[["telescope", "filter_name", "human_readable_refs", "converted_flux"]].values,
+                hovertemplate = f"""
+                <b>{'Days' if log_x else 'Date'}: %{{x}}<br>
+                Flux: %{{customdata[3]}}</b><br>
+                Telescope: %{{customdata[0]}}<br>
+                Filter: %{{customdata[1]}}<br>
+                Source: %{{customdata[2]}}<br>
+                """,
+                **legend
             )
 
-        if obs_label == 'Radio':
-            ylabel = 'Flux Density [mJy]'
-            yaxis_type = "log"
-        elif obs_label == 'UV/Optical/IR':
-            ylabel = 'AB Magnitude'
-            yaxis_type = "linear"
-        elif obs_label == 'X-Ray':
-            ylabel = 'Flux Density [uJy]'
-            yaxis_type = "log"
-        else:
-            raise ValueError('Invalid plot label!')
+        if offset_step:
+            ylabel += " (offset)"
 
-        # set some date and flux limits to make the plots look a little prettier
-        disc_date = meta.get_discovery_date()
-
-        if disc_date is None:
-            if np.all(phot.upperlimit):
-                disc_date = Time(
-                    phot.converted_date.min(),
-                    format="iso"
-                ).mjd - 10
-            else:
-                # then just use the first detection
-                disc_date = Time(
-                    phot[~phot.upperlimit].converted_date.min(),
-                    format="iso"
-                ).mjd - 10
-        else:
-            disc_date = disc_date.mjd
-
-        # update the axis with labels and ranges
+        # update the axis with labels
         fig.update_layout(
             dict(
                 xaxis = dict(
-                    title='Date',
+                    title='Days Since Discovery' if log_x else 'Date',
+                    type='log' if log_x else '-',
                 ),
                 yaxis = dict(
                     title=ylabel,
                     type=yaxis_type
                 ),
+                legend = dict(groupclick="toggleitem"),
             ),
             autosize=True
         )
 
         if obs_label == 'UV/Optical/IR':
             fig.update_yaxes(autorange='reversed')
-        if obs_label in {"Radio", "X-Ray"} and fig.layout.yaxis.autorange == 'reversed':
+        elif fig.layout.yaxis.autorange == 'reversed':
             fig.update_yaxes(autorange=True)
 
         #plot.update_figure(fig)
@@ -191,6 +238,8 @@ def plot_lightcurve(phot, obs_label, plot, meta, show_limits=True):
         logger.info("Successfully updated the light curve plot!")
     except Exception as e:
         logger.error(f"Error in plot_lightcurve: {e}", exc_info=True)
+
+    return n_dropped
     
 def plot_sed(phot, plot, meta, dt=DELTA_T, start_time=MIN_T, end_time=MAX_T, xaxis=XAXIS):
 
@@ -1122,13 +1171,30 @@ async def transient_subpage(transient_default_name:str):
 
                 plot_options = list(phot_types.keys())
 
+                # "All" puts every regime on one flux density axis
+                if len(plot_options) > 1:
+                    all_lc = allphot.copy()
+                    all_lc["converted_flux"] = all_lc.converted_flux.astype(float) * 1e3 # Jy -> mJy
+                    all_lc["converted_flux_err"] = all_lc.converted_flux_err.astype(float) * 1e3
+                    all_lc["converted_date"] = Time(
+                        all_lc.converted_date.astype(float).tolist(), format="mjd"
+                    ).iso
+                    phot_types[ALL_LABEL] = all_lc
+                    plot_options.append(ALL_LABEL)
+
                 def redraw_lc():
-                    plot_lightcurve(
+                    n_dropped = plot_lightcurve(
                         phot_types[plot_toggle.value],
                         plot_toggle.value,
                         plot_lc,
                         dataset,
-                        show_limits=bool(show_limits.value)
+                        show_limits=bool(show_limits.value),
+                        offset_step=float(lc_offset.value or 0.0),
+                        log_x=bool(lc_log_x.value),
+                    )
+                    lc_status.set_text(
+                        f"{n_dropped} point(s) at or before the discovery date are not shown on the log axis."
+                        if n_dropped else ""
                     )
 
                 with ui.column().classes(controls_classes):
@@ -1136,7 +1202,7 @@ async def transient_subpage(transient_default_name:str):
                         plot_options,
                         value=plot_options[0],
                         on_change=lambda e : redraw_lc()
-                    )
+                    ).classes("flex-wrap")
 
                     if len(plot_options) == 1:
                         plot_toggle.disable() # we don't want to show it
@@ -1147,6 +1213,24 @@ async def transient_subpage(transient_default_name:str):
                         on_change = lambda e : redraw_lc()
                     )
 
+                    lc_offset = ui.number(
+                        label="Offset between bands",
+                        value=0.0,
+                        step=0.5,
+                        on_change=lambda e : redraw_lc()
+                    ).classes("w-full")
+                    with lc_offset.add_slot("prepend"):
+                        with ui.icon("help"):
+                            ui.tooltip("Shifts each band by this much more than the one before it: in magnitudes, or in dex (factors of 10) on a flux axis.")
+
+                    lc_log_x = ui.checkbox(
+                        "Log time axis (days since discovery)",
+                        value=False,
+                        on_change=lambda e : redraw_lc()
+                    )
+
+                    lc_status = ui.label("").classes("text-sm")
+
                     with ui.row():
                         ui.button(
                             "Clear All",
@@ -1155,7 +1239,9 @@ async def transient_subpage(transient_default_name:str):
                                 plot_toggle.value,
                                 plot_lc,
                                 dataset,
-                                show_limits=bool(show_limits.value)
+                                show_limits=bool(show_limits.value),
+                                offset_step=float(lc_offset.value or 0.0),
+                                log_x=bool(lc_log_x.value),
                             )
                         )
 
