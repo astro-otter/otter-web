@@ -5,15 +5,16 @@ A visitor pastes a DOI, arXiv ID or ADS link on the upload page. The site reads
 an identifier out of it (it never fetches the link itself), looks the paper up in
 NASA ADS, and, if the paper is refereed and has an arXiv source, saves a request
 for an admin to approve. After approval, otterbot reads the paper's tables and
-uploads what it finds to the vetting collection. A paper otterbot has already
-handled (it is in otterbot's ledger) gets no new review: its request starts at
-the ledger's outcome instead (see submit()).
+uploads what it finds to the vetting collection.
 
-This module has no NiceGUI or database code, so it can be tested on its own.
-Requests are kept in a JSON file for now (OTTER_WEB_REQUESTS_FILE); only the five
-storage functions at the bottom know that.
+Requests live in otterbot's ledger: one entry per paper, keyed by its arXiv ID,
+so a request's ID is the paper's ledger key and a paper otterbot has already
+handled needs no new request (see "otterbot's ledger" below).
 
-Statuses (status, then the possible reasons):
+This module has no NiceGUI or database code, so it can be tested on its own; the
+site registers the ledger it uses (set_ledger).
+
+What the visitor sees (status, then the possible reasons):
 
   pending_review   waiting for an admin
   declined         admin | rejected_triage | no_machine_data
@@ -28,15 +29,10 @@ LEDGER_TO_REQUEST.
 from __future__ import annotations
 
 import datetime
-import json
 import logging
 import os
 import re
-import tempfile
-import threading
-import uuid
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import requests
@@ -421,156 +417,55 @@ def arxiv_url(arxiv_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# storage: the only part that knows requests live in a JSON file
+# otterbot's ledger: where requests are stored
+#
+# A request is part of the paper's entry in otterbot_ledger (one document per
+# paper, _key = the arXiv ID without version, see ledger_key). It adds three
+# ledger statuses before otterbot's own, and a `request` field:
+#
+#   requested          a visitor asked; waiting for an admin
+#   request_declined   an admin declined
+#   request_approved   an admin approved; otterbot's requests job will read it
+#
+#   request: {submitted_text, identifier, paper, created,
+#             decided_by, decided_at, note}
+#
+# After approval otterbot's own statuses take over (candidate ... uploaded), and
+# visitor_status() works out what the visitor sees from the entry. The ledger is
+# reached through a store the site registers (set_ledger, see ledger_store.py).
 # ---------------------------------------------------------------------------
 
-_lock = threading.Lock()
+REQUESTED = "requested"
+REQUEST_DECLINED = "request_declined"
+REQUEST_APPROVED = "request_approved"
+REQUEST_STATUSES = (REQUESTED, REQUEST_DECLINED, REQUEST_APPROVED)
+# every ledger status this module understands; otterbot's must all be in here
+KNOWN_LEDGER_STATUSES = set(LEDGER_TO_REQUEST) | set(REQUEST_STATUSES) | {"awaiting_refereed"}
+
+# otterbot retries a paper that failed on its next run
+_RETRIED_NOTE = "otterbot hit an error on this paper earlier and will retry it on its next run."
+
+_ledger = None
 
 
-def requests_file() -> Path:
-    default = Path.home() / ".otter-web" / "paper_requests.json"
-    return Path(os.environ.get("OTTER_WEB_REQUESTS_FILE") or default)
+class LedgerUnavailable(RuntimeError):
+    """otterbot's ledger could not be read or written"""
+
+
+def set_ledger(store) -> None:
+    """The ledger store to use (see ledger_store.py); the site sets it at startup"""
+    global _ledger
+    _ledger = store
+
+
+def _store():
+    if _ledger is None:
+        raise LedgerUnavailable("no ledger store is set up")
+    return _ledger
 
 
 def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-
-
-def _read() -> dict:
-    path = requests_file()
-    if not path.exists():
-        return {}
-    return json.loads(path.read_text())
-
-
-def _write(data: dict) -> None:
-    path = requests_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".paper_requests.")
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
-
-
-def _check(status: str, reason: str | None) -> None:
-    if status not in REASONS:
-        raise ValueError(f"unknown status {status!r}")
-    allowed = REASONS[status]
-    if allowed is None and reason is not None:
-        raise ValueError(f"status {status!r} takes no reason")
-    if allowed is not None and reason not in allowed:
-        raise ValueError(f"status {status!r} needs a reason from {sorted(allowed)}")
-
-
-def create(
-    text: str,
-    ident: Identifier,
-    info: Paper,
-    status: str = PENDING_REVIEW,
-    reason: str | None = None,
-    note: str | None = None,
-    by: str | None = None,
-) -> dict:
-    """
-    Save a new request and return it. It waits for review unless given another
-    starting status (a paper otterbot has already handled).
-    """
-    _check(status, reason)
-    now = _now()
-    req = {
-        "id": uuid.uuid4().hex,
-        "submitted_text": text.strip()[:500],
-        "identifier": asdict(ident),
-        "paper": asdict(info),
-        "status": status,
-        "reason": reason,
-        "note": note,
-        "created": now,
-        "updated": now,
-        "history": [{"status": status, "reason": reason, "at": now, "by": by}],
-    }
-    with _lock:
-        data = _read()
-        data[req["id"]] = req
-        _write(data)
-    return req
-
-
-def get(request_id: str) -> dict | None:
-    with _lock:
-        return _read().get(request_id)
-
-
-def find_by_paper(info: Paper) -> dict | None:
-    """The most recent request for the same paper (by bibcode or arXiv ID)"""
-    with _lock:
-        reqs = list(_read().values())
-    same = [
-        r
-        for r in reqs
-        if r["paper"]["bibcode"] == info.bibcode
-        or (info.arxiv_id and r["paper"].get("arxiv_id") == info.arxiv_id)
-    ]
-    return max(same, key=lambda r: r["created"]) if same else None
-
-
-def list_requests(status: str | None = None) -> list[dict]:
-    """Requests, newest first, optionally only those with this status"""
-    with _lock:
-        reqs = list(_read().values())
-    if status is not None:
-        reqs = [r for r in reqs if r["status"] == status]
-    return sorted(reqs, key=lambda r: r["created"], reverse=True)
-
-
-def set_status(
-    request_id: str,
-    status: str,
-    reason: str | None = None,
-    note: str | None = None,
-    by: str | None = None,
-    expect: str | None = None,
-) -> dict:
-    """
-    Move a request to a new status, recording who did it and when. With `expect`,
-    refuse unless the request currently has that status (checked under the same
-    lock as the write, so two admins cannot both decide the same request).
-    """
-    _check(status, reason)
-
-    with _lock:
-        data = _read()
-        req = data.get(request_id)
-        if req is None:
-            raise KeyError(f"no paper request {request_id!r}")
-        if expect is not None and req["status"] != expect:
-            raise ValueError(f"request is already {req['status']}")
-        now = _now()
-        req.update(status=status, reason=reason, note=note, updated=now)
-        req["history"].append({"status": status, "reason": reason, "at": now, "by": by})
-        _write(data)
-    return req
-
-
-# ---------------------------------------------------------------------------
-# otterbot's ledger
-#
-# The ledger is read through a function the site registers at startup
-# (set_ledger_reader), so this module needs no database code and the preview and
-# tests can use a fake. Without a reader every paper counts as not in the ledger.
-# ---------------------------------------------------------------------------
-
-_ledger_reader = None
-
-# otterbot will retry a paper that failed on its next run, so a new request
-# for it is already in hand rather than failed
-_RETRIED_NOTE = "otterbot hit an error on this paper earlier and will retry it on its next run."
-
-
-def set_ledger_reader(reader) -> None:
-    """reader(key) returns the otterbot_ledger document with that _key, or None"""
-    global _ledger_reader
-    _ledger_reader = reader
 
 
 def ledger_key(arxiv_id: str) -> str:
@@ -582,32 +477,86 @@ def ledger_key(arxiv_id: str) -> str:
     )
 
 
-def ledger_entry(arxiv_id: str) -> dict | None:
-    """
-    otterbot's ledger entry for this paper, or None. If the ledger cannot be
-    read the paper is treated as new: an admin still reviews it, and otterbot
-    checks its own ledger before processing anything.
-    """
-    if _ledger_reader is None:
-        return None
-    try:
-        return _ledger_reader(ledger_key(arxiv_id))
-    except Exception as e:
-        log.warning(f"Could not read the otterbot ledger for {arxiv_id}: {e}")
-        return None
-
-
-def status_at_submit(ledger_status: str | None) -> tuple[str, str | None, str | None] | None:
-    """
-    (status, reason, note) for a new request of a paper with this ledger status,
-    or None if it should go to an admin as usual.
-    """
+def visitor_status(
+    ledger_status: str | None, request: dict | None = None
+) -> tuple[str, str | None, str | None] | None:
+    """(status, reason, note) the visitor sees for a ledger status, or None if none fits"""
+    if ledger_status == REQUESTED:
+        return PENDING_REVIEW, None, None
+    if ledger_status == REQUEST_DECLINED:
+        return DECLINED, "admin", (request or {}).get("note")
+    if ledger_status == REQUEST_APPROVED:
+        return PROCESSING, None, None
     if ledger_status == "failed":
         return PROCESSING, None, _RETRIED_NOTE
     mapped = status_from_ledger(ledger_status) if ledger_status else None
-    if mapped is None:  # not in the ledger, awaiting_refereed, or unknown
-        return None
-    return mapped[0], mapped[1], None
+    return (mapped[0], mapped[1], None) if mapped else None
+
+
+def _paper_details(entry: dict) -> dict:
+    """The paper's details: from the request, or what otterbot recorded"""
+    req = entry.get("request") or {}
+    if req.get("paper"):
+        return req["paper"]
+    return {
+        "bibcode": entry.get("bibcode"),
+        "arxiv_id": entry.get("arxiv_id") or entry.get("_key"),
+        "title": entry.get("title") or "",
+        "refereed": entry.get("refereed"),
+    }
+
+
+def view(entry: dict) -> dict:
+    """What the pages show for a ledger entry"""
+    req = entry.get("request") or {}
+    # a status otterbot added after this code was written: assume it is working
+    status, reason, note = visitor_status(entry.get("status"), req) or (PROCESSING, None, None)
+
+    history = []
+    for h in entry.get("history") or []:
+        vs = visitor_status(h.get("status"), req)
+        if vs is None:
+            continue
+        if history and (history[-1]["status"], history[-1]["reason"]) == vs[:2]:
+            continue  # e.g. candidate then extracted: both "processing"
+        by = h.get("by") or ("otterbot" if h.get("status") not in REQUEST_STATUSES else None)
+        history.append({"status": vs[0], "reason": vs[1], "at": h.get("at"), "by": by})
+
+    return {
+        "id": entry["_key"],
+        "status": status,
+        "reason": reason,
+        "note": note,
+        "paper": _paper_details(entry),
+        "submitted_text": req.get("submitted_text"),
+        "created": req.get("created") or (history[0]["at"] if history else None),
+        "updated": entry.get("updated"),
+        "history": history,
+        "requested": bool(req),
+    }
+
+
+def get(request_id: str) -> dict | None:
+    """The request (or otterbot's record) for this ledger key, as the pages show it"""
+    try:
+        entry = _store().get(request_id)
+    except LedgerUnavailable:
+        raise
+    except Exception as e:
+        raise LedgerUnavailable(str(e)) from e
+    return view(entry) if entry else None
+
+
+def list_requests(status: str | None = None) -> list[dict]:
+    """Requests made by visitors, newest first, optionally only with this visitor status"""
+    try:
+        entries = _store().requests()
+    except LedgerUnavailable:
+        raise
+    except Exception as e:
+        raise LedgerUnavailable(str(e)) from e
+    views = [view(e) for e in entries]
+    return [v for v in views if status is None or v["status"] == status]
 
 
 # ---------------------------------------------------------------------------
@@ -621,10 +570,20 @@ class Submission:
 
     request: dict | None = None
     error: str | None = None
-    # the request already existed (someone asked for this paper before)
+    # a new request was saved (counts towards the visitor's daily limit)
+    created: bool = False
+    # someone had already asked for this paper
     earlier: bool = False
-    # the request was created from otterbot's ledger, not sent for review
+    # otterbot had already handled the paper; nothing was saved
     from_ledger: bool = False
+
+
+_UNAVAILABLE = "OTTER cannot take paper requests right now. Please try again later."
+
+
+def _existing(entry: dict) -> Submission:
+    has_request = bool(entry.get("request"))
+    return Submission(request=view(entry), earlier=has_request, from_ledger=not has_request)
 
 
 def submit(text: str, token: str | None = None, session=None) -> Submission:
@@ -632,10 +591,11 @@ def submit(text: str, token: str | None = None, session=None) -> Submission:
     Handle the text a visitor pasted: read the identifier, look the paper up in
     ADS, then in this order
 
-      1. an earlier request for the same paper    -> show it
-      2. otterbot has already handled the paper   -> new request at the ledger's outcome
-      3. not refereed, or no arXiv version        -> say why; nothing is saved
-      4. otherwise                                -> new request, waiting for review
+      1. no arXiv version                       -> say so; nothing is saved
+      2. the paper is in otterbot's ledger      -> show that entry (an earlier
+         request, or what otterbot found); nothing is saved
+      3. not refereed                           -> say so; nothing is saved
+      4. otherwise                              -> save a request for review
     """
     try:
         ident = identify(text)
@@ -654,27 +614,58 @@ def submit(text: str, token: str | None = None, session=None) -> Submission:
             error=f"NASA ADS has no paper with {ident.kind} {ident.value}. "
             "Please check it and try again."
         )
+    if not info.arxiv_id:
+        return Submission(error=f"{info.title}: {ineligible_reason(info)}")
 
-    earlier = find_by_paper(info)
-    if earlier is not None:
-        return Submission(request=earlier, earlier=True)
+    key = ledger_key(info.arxiv_id)
+    try:
+        store = _store()
+        entry = store.get(key)
+        # awaiting_refereed: otterbot saw the preprint; the request takes it over
+        if entry is not None and entry.get("status") != "awaiting_refereed":
+            return _existing(entry)
 
-    if info.arxiv_id:
-        entry = ledger_entry(info.arxiv_id)
-        start = status_at_submit(entry.get("status")) if entry else None
-        if start is not None:
-            status, reason, note = start
-            req = create(text, ident, info, status, reason, note, by="otterbot")
-            log.info(f"Paper request {req['id']} for {info.bibcode} starts at {status} from the ledger")
-            return Submission(request=req, from_ledger=True)
+        why = ineligible_reason(info)
+        if why:
+            return Submission(error=f"{info.title}: {why}")
 
-    why = ineligible_reason(info)
-    if why:
-        return Submission(error=f"{info.title}: {why}")
+        now = _now()
+        request = {
+            "submitted_text": text.strip()[:500],
+            "identifier": asdict(ident),
+            "paper": asdict(info),
+            "created": now,
+            "decided_by": None,
+            "decided_at": None,
+            "note": None,
+        }
+        step = {"status": REQUESTED, "at": now, "by": None}
+        if entry is None:
+            doc = {
+                "_key": key,
+                "arxiv_id": key,
+                "bibcode": info.bibcode,
+                "title": info.title,
+                "refereed": info.refereed,
+                "status": REQUESTED,
+                "history": [step],
+                "updated": now,
+                "request": request,
+            }
+            saved = doc if store.insert(doc) else None
+        else:
+            saved = store.transition(key, "awaiting_refereed", REQUESTED, step, request, now)
+        if saved is None:  # someone else asked for it at the same moment
+            return _existing(store.get(key))
+    except LedgerUnavailable:
+        log.warning("No ledger store is set up for paper requests")
+        return Submission(error=_UNAVAILABLE)
+    except Exception as e:
+        log.warning(f"Paper request for {key} failed in the ledger: {e}")
+        return Submission(error=_UNAVAILABLE)
 
-    req = create(text, ident, info)
-    log.info(f"New paper request {req['id']} for {info.bibcode}")
-    return Submission(request=req)
+    log.info(f"New paper request {key} ({info.bibcode})")
+    return Submission(request=view(saved), created=True)
 
 
 # ---------------------------------------------------------------------------
@@ -682,17 +673,32 @@ def submit(text: str, token: str | None = None, session=None) -> Submission:
 # ---------------------------------------------------------------------------
 
 
+def _decide(request_id: str, status: str, by: str | None, note: str | None = None) -> dict:
+    now = _now()
+    fields = {"decided_by": by, "decided_at": now}
+    if note is not None:
+        fields["note"] = note
+    store = _store()
+    new = store.transition(
+        request_id, REQUESTED, status, {"status": status, "at": now, "by": by}, fields, now
+    )
+    if new is None:
+        entry = store.get(request_id)
+        if entry is None:
+            raise KeyError(f"no paper request {request_id!r}")
+        current = view(entry)
+        raise ValueError(f"request is already {STATUS_LABELS[current['status']].lower()}")
+    return view(new)
+
+
 def approve(request_id: str, by: str | None = None) -> dict:
     """
-    An admin approved the request: it now waits for otterbot. How otterbot is
-    told (start a job now, or the next scheduled run) is decided later; this is
-    the one place it will be added.
+    An admin approved the request. otterbot's requests job (every 15 minutes,
+    except Mondays, when the weekly run happens) picks up request_approved entries.
     """
-    return set_status(request_id, PROCESSING, by=by, expect=PENDING_REVIEW)
+    return _decide(request_id, REQUEST_APPROVED, by)
 
 
 def decline(request_id: str, note: str | None = None, by: str | None = None) -> dict:
     note = (note or "").strip()[:1000] or None
-    return set_status(
-        request_id, DECLINED, reason="admin", note=note, by=by, expect=PENDING_REVIEW
-    )
+    return _decide(request_id, REQUEST_DECLINED, by, note)

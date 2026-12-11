@@ -1,5 +1,4 @@
 import importlib.util
-import json
 import sys
 from pathlib import Path
 
@@ -11,6 +10,12 @@ _spec = importlib.util.spec_from_file_location("paper_requests", _path)
 pr = importlib.util.module_from_spec(_spec)
 sys.modules["paper_requests"] = pr  # dataclasses look the module up
 _spec.loader.exec_module(pr)
+
+_spec = importlib.util.spec_from_file_location(
+    "ledger_store", _path.parent / "ledger_store.py"
+)
+ledger_store = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ledger_store)
 
 Identifier = pr.Identifier
 
@@ -213,89 +218,6 @@ def test_ledger_mapping_uses_valid_statuses():
     assert pr.status_from_ledger("awaiting_refereed") is None
 
 
-# ---------------------------------------------------------------------------
-# storage
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def store(tmp_path, monkeypatch):
-    path = tmp_path / "requests.json"
-    monkeypatch.setenv("OTTER_WEB_REQUESTS_FILE", str(path))
-    return path
-
-
-def _new(text="10.0000/otter.sample.1"):
-    ident = pr.identify(text)
-    return pr.create(text, ident, pr.SAMPLE_PAPERS[ident])
-
-
-def test_create_and_get(store):
-    req = _new()
-    assert req["status"] == "pending_review"
-    assert req["reason"] is None
-    assert len(req["history"]) == 1
-    assert pr.get(req["id"]) == req
-    assert json.loads(store.read_text())[req["id"]]["paper"]["arxiv_id"] == "9901.00001"
-    assert pr.get("nope") is None
-
-
-def test_find_by_paper(store):
-    req = _new()
-    same = pr.SAMPLE_PAPERS[Identifier("arxiv", "9901.00001")]
-    assert pr.find_by_paper(same)["id"] == req["id"]
-    other = pr.SAMPLE_PAPERS[Identifier("doi", "10.0000/otter.sample.2")]
-    assert pr.find_by_paper(other) is None
-
-
-def test_list_requests(store):
-    a = _new()
-    b = _new("10.0000/otter.sample.2")
-    pr.decline(a["id"], by="admin")
-    assert {r["id"] for r in pr.list_requests()} == {a["id"], b["id"]}
-    assert [r["id"] for r in pr.list_requests("pending_review")] == [b["id"]]
-    assert [r["id"] for r in pr.list_requests("declined")] == [a["id"]]
-
-
-def test_approve(store):
-    req = _new()
-    out = pr.approve(req["id"], by="vetting-user")
-    assert out["status"] == "processing"
-    assert out["history"][-1]["by"] == "vetting-user"
-    with pytest.raises(ValueError, match="already processing"):
-        pr.approve(req["id"])
-    with pytest.raises(ValueError):
-        pr.decline(req["id"])
-
-
-def test_decline_with_note(store):
-    req = _new()
-    out = pr.decline(req["id"], note="  data is only in a figure ", by="vetting-user")
-    assert (out["status"], out["reason"], out["note"]) == (
-        "declined", "admin", "data is only in a figure"
-    )
-    assert pr.message(out["status"], out["reason"])
-
-
-def test_set_status_validates(store):
-    req = _new()
-    with pytest.raises(ValueError, match="unknown status"):
-        pr.set_status(req["id"], "uploaded")
-    with pytest.raises(ValueError, match="needs a reason"):
-        pr.set_status(req["id"], "declined")
-    with pytest.raises(ValueError, match="needs a reason"):
-        pr.set_status(req["id"], "failed", reason="no_machine_data")
-    with pytest.raises(ValueError, match="takes no reason"):
-        pr.set_status(req["id"], "in_vetting", reason="admin")
-    with pytest.raises(KeyError):
-        pr.set_status("nope", "processing")
-    # what otterbot will do in stage 3
-    pr.set_status(req["id"], "processing")
-    out = pr.set_status(req["id"], *pr.status_from_ledger("no_machine_data"), by="otterbot")
-    assert (out["status"], out["reason"]) == ("declined", "no_machine_data")
-    assert [h["status"] for h in out["history"]] == ["pending_review", "processing", "declined"]
-
-
 @pytest.mark.parametrize("doc", [REFEREED, EPRINT, {"bibcode": "2026ApJ...1....2B"}])
 def test_parsing_matches_otterbot(doc):
     """Our ADS record parsing must agree with otterbot's (skipped without otterbot)"""
@@ -327,64 +249,128 @@ def test_ledger_key_matches_otterbot(arxiv_id):
     assert pr.ledger_key(arxiv_id) == ledger.key_for(arxiv_id)
 
 
+def test_otterbot_statuses_are_known():
+    """Every status otterbot can write must have a meaning here"""
+    ledger = pytest.importorskip("otterbot.ledger")
+    assert set(ledger.STATUSES) <= pr.KNOWN_LEDGER_STATUSES
+
+
 @pytest.mark.parametrize(
-    "ledger_status, start",
+    "ledger_status, expected",
     [
+        ("requested", ("pending_review", None)),
+        ("request_declined", ("declined", "admin")),
+        ("request_approved", ("processing", None)),
+        ("candidate", ("processing", None)),
+        ("extracted", ("processing", None)),
         ("uploaded", ("in_vetting", None)),
         ("rejected_triage", ("declined", "rejected_triage")),
         ("no_machine_data", ("declined", "no_machine_data")),
         ("needs_human", ("failed", "needs_human")),
-        ("candidate", ("processing", None)),
-        ("extracted", ("processing", None)),
         ("failed", ("processing", None)),  # otterbot retries it on its next run
         ("awaiting_refereed", None),
         ("something_new", None),
         (None, None),
     ],
 )
-def test_status_at_submit(ledger_status, start):
-    got = pr.status_at_submit(ledger_status)
-    assert (got[:2] if got else None) == start
+def test_visitor_status(ledger_status, expected):
+    got = pr.visitor_status(ledger_status, {"note": "n"})
+    assert (got[:2] if got else None) == expected
     if ledger_status == "failed":
         assert "retry" in got[2]
+    if ledger_status == "request_declined":
+        assert got[2] == "n"
+
+
+def test_every_known_ledger_status_but_awaiting_refereed_maps():
+    for st in pr.KNOWN_LEDGER_STATUSES - {"awaiting_refereed"}:
+        status, reason, _ = pr.visitor_status(st)
+        allowed = pr.REASONS[status]
+        assert (reason is None) if allowed is None else (reason in allowed), st
+
+
+def test_view_of_otterbot_only_entry():
+    entry = {
+        "_key": "2001.01409",
+        "arxiv_id": "2001.01409",
+        "bibcode": "2021ApJ...908....4V",
+        "title": "Seventeen TDEs",
+        "status": "uploaded",
+        "history": [
+            {"status": "candidate", "at": "t1"},
+            {"status": "extracted", "at": "t2"},
+            {"status": "uploaded", "at": "t3"},
+        ],
+        "updated": "t3",
+    }
+    v = pr.view(entry)
+    assert (v["id"], v["status"], v["requested"]) == ("2001.01409", "in_vetting", False)
+    assert v["paper"]["title"] == "Seventeen TDEs"
+    # candidate and extracted are both "processing": shown once
+    assert [(h["status"], h["by"]) for h in v["history"]] == [
+        ("processing", "otterbot"),
+        ("in_vetting", "otterbot"),
+    ]
+
+
+def test_view_of_unknown_status_shows_processing():
+    v = pr.view({"_key": "k", "status": "something_new", "history": []})
+    assert v["status"] == "processing"
 
 
 # ---------------------------------------------------------------------------
-# submit
+# submit, approve, decline (against an in-memory ledger)
 # ---------------------------------------------------------------------------
 
 S1 = "10.0000/otter.sample.1"  # refereed, arXiv 9901.00001
+K1 = "9901.00001"
 
 
 @pytest.fixture
-def offline(store, monkeypatch):
-    """Offline ADS samples, an empty request store, and a fake ledger"""
+def ledger(monkeypatch):
+    """Offline ADS samples and an empty in-memory ledger"""
     monkeypatch.delenv("ADS_DEV_KEY", raising=False)
-    ledger = {}
-    monkeypatch.setattr(pr, "_ledger_reader", ledger.get)
-    return ledger
+    store = ledger_store.MemoryLedgerStore()
+    monkeypatch.setattr(pr, "_ledger", store)
+    return store
 
 
-def test_submit_errors(offline):
+def test_submit_errors(ledger):
     assert "recognise" in pr.submit("hello").error
     assert "has no paper" in pr.submit("10.1093/mnras/stab1234").error
     assert "no arXiv version" in pr.submit("10.0000/otter.sample.2").error
     assert "not refereed" in pr.submit("10.0000/otter.sample.3").error
-    assert pr.list_requests() == []  # nothing saved
+    assert ledger.entries == {}  # nothing saved
 
 
-def test_submit_ads_down(store):
+def test_submit_ads_down(ledger):
     s = FakeSession(exc=ConnectionError("down"))
     assert "could not reach NASA ADS" in pr.submit(S1, token="t", session=s).error
 
 
-def test_submit_new_then_earlier(offline):
+def test_submit_saves_a_ledger_entry(ledger):
+    res = pr.submit(S1)
+    assert res.created and not res.earlier and not res.from_ledger
+    assert res.request["id"] == K1
+    assert res.request["status"] == "pending_review"
+
+    e = ledger.entries[K1]
+    assert e["_key"] == e["arxiv_id"] == K1
+    assert e["status"] == "requested"
+    assert e["bibcode"] == "2099Sampl.001..001A" and e["refereed"] is True
+    assert [h["status"] for h in e["history"]] == ["requested"]
+    assert e["request"]["submitted_text"] == S1
+    assert e["request"]["identifier"] == {"kind": "doi", "value": S1}
+    assert e["request"]["paper"]["arxiv_id"] == K1
+    assert e["request"]["decided_by"] is None
+
+
+def test_submit_again_shows_the_same_request(ledger):
     first = pr.submit(S1)
-    assert first.request["status"] == "pending_review"
-    assert not first.earlier and not first.from_ledger
     again = pr.submit("arxiv.org/abs/9901.00001v2")
-    assert again.earlier and again.request["id"] == first.request["id"]
-    assert len(pr.list_requests()) == 1
+    assert again.earlier and not again.created
+    assert again.request["id"] == first.request["id"]
+    assert len(ledger.entries) == 1
 
 
 @pytest.mark.parametrize(
@@ -398,40 +384,186 @@ def test_submit_new_then_earlier(offline):
         ("failed", "processing", None),
     ],
 )
-def test_submit_paper_in_ledger(offline, ledger_status, status, reason):
-    offline["9901.00001"] = {"_key": "9901.00001", "status": ledger_status}
+def test_submit_paper_otterbot_handled(ledger, ledger_status, status, reason):
+    entry = {"_key": K1, "status": ledger_status, "history": [{"status": ledger_status, "at": "t"}]}
+    ledger.entries[K1] = dict(entry)
     res = pr.submit(S1)
-    req = res.request
-    assert res.from_ledger and not res.earlier
-    assert (req["status"], req["reason"]) == (status, reason)
-    assert req["history"] == [
-        {"status": status, "reason": reason, "at": req["created"], "by": "otterbot"}
-    ]
-    assert pr.list_requests("pending_review") == []  # never sent for review
-    # a second visitor lands on the same request
-    assert pr.submit("9901.00001").request["id"] == req["id"]
+    assert res.from_ledger and not res.created and not res.earlier
+    assert (res.request["status"], res.request["reason"]) == (status, reason)
+    assert ledger.entries[K1] == entry  # nothing written
 
 
-def test_submit_ledger_awaiting_refereed_goes_to_review(offline):
-    offline["9901.00001"] = {"status": "awaiting_refereed"}
-    assert pr.submit(S1).request["status"] == "pending_review"
+def test_submit_awaiting_refereed_becomes_a_request(ledger):
+    ledger.entries[K1] = {
+        "_key": K1,
+        "status": "awaiting_refereed",
+        "history": [{"status": "awaiting_refereed", "at": "t0"}],
+        "warnings": ["kept"],
+    }
+    res = pr.submit(S1)
+    assert res.created and res.request["status"] == "pending_review"
+    e = ledger.entries[K1]
+    assert e["status"] == "requested"
+    assert [h["status"] for h in e["history"]] == ["awaiting_refereed", "requested"]
+    assert e["warnings"] == ["kept"]  # otterbot's fields untouched
+    assert e["request"]["submitted_text"] == S1
 
 
-def test_submit_ledger_unreadable_goes_to_review(offline, monkeypatch):
+def test_submit_race_shows_the_other_request(ledger, monkeypatch):
+    """Another visitor saves the same paper between our read and our insert"""
+    real_insert = ledger.insert
+
+    def insert_after_someone_else(doc):
+        real_insert({**doc, "request": {**doc["request"], "submitted_text": "other"}})
+        return real_insert(doc)
+
+    monkeypatch.setattr(ledger, "insert", insert_after_someone_else)
+    res = pr.submit(S1)
+    assert res.earlier and not res.created
+    assert res.request["submitted_text"] == "other"
+
+
+def test_submit_without_ledger(monkeypatch):
+    monkeypatch.delenv("ADS_DEV_KEY", raising=False)
+    monkeypatch.setattr(pr, "_ledger", None)
+    assert "cannot take paper requests" in pr.submit(S1).error
+
+
+def test_submit_ledger_down(ledger, monkeypatch):
     def broken(key):
-        raise RuntimeError("collection not found")
+        raise RuntimeError("connection refused")
 
-    monkeypatch.setattr(pr, "_ledger_reader", broken)
-    res = pr.submit(S1)
-    assert res.request["status"] == "pending_review" and not res.from_ledger
-
-
-def test_submit_without_ledger_reader(offline, monkeypatch):
-    monkeypatch.setattr(pr, "_ledger_reader", None)
-    assert pr.submit(S1).request["status"] == "pending_review"
+    monkeypatch.setattr(ledger, "get", broken)
+    assert "cannot take paper requests" in pr.submit(S1).error
 
 
-def test_create_checks_status(store):
-    ident = pr.identify(S1)
+def test_get_and_list(ledger):
+    pr.submit(S1)
+    ledger.entries["2001.01409"] = {"_key": "2001.01409", "status": "uploaded", "history": []}
+    assert pr.get(K1)["status"] == "pending_review"
+    assert pr.get("2001.01409")["requested"] is False
+    assert pr.get("nope") is None
+    # only visitors' requests are listed
+    assert [r["id"] for r in pr.list_requests()] == [K1]
+    assert [r["id"] for r in pr.list_requests("pending_review")] == [K1]
+    assert pr.list_requests("declined") == []
+
+
+def test_get_ledger_down(ledger, monkeypatch):
+    monkeypatch.setattr(ledger, "get", lambda key: 1 / 0)
+    with pytest.raises(pr.LedgerUnavailable):
+        pr.get(K1)
+
+
+def test_approve(ledger):
+    pr.submit(S1)
+    v = pr.approve(K1, by="vetting-user")
+    assert v["status"] == "processing"
+    e = ledger.entries[K1]
+    assert e["status"] == "request_approved"
+    assert e["history"][-1]["status"] == "request_approved"
+    assert e["history"][-1]["by"] == "vetting-user"
+    assert e["request"]["decided_by"] == "vetting-user" and e["request"]["decided_at"]
+    assert e["request"]["submitted_text"] == S1  # the rest of the request is kept
+    with pytest.raises(ValueError, match="already processing"):
+        pr.approve(K1)
     with pytest.raises(ValueError):
-        pr.create(S1, ident, pr.SAMPLE_PAPERS[ident], status="declined")
+        pr.decline(K1)
+
+
+def test_decline_with_note(ledger):
+    pr.submit(S1)
+    v = pr.decline(K1, note="  data is only in a figure ", by="vetting-user")
+    assert (v["status"], v["reason"], v["note"]) == ("declined", "admin", "data is only in a figure")
+    assert ledger.entries[K1]["status"] == "request_declined"
+    assert [r["id"] for r in pr.list_requests("declined")] == [K1]
+
+
+def test_decide_missing(ledger):
+    with pytest.raises(KeyError):
+        pr.approve("nope")
+
+
+def test_request_history_after_otterbot(ledger):
+    """What the visitor sees once otterbot has worked on an approved request"""
+    pr.submit(S1)
+    pr.approve(K1, by="vetting-user")
+    e = ledger.entries[K1]
+    e["history"] += [{"status": "candidate", "at": "t4"}, {"status": "uploaded", "at": "t5"}]
+    e["status"] = "uploaded"
+    v = pr.get(K1)
+    assert v["status"] == "in_vetting"
+    assert [(h["status"], h["by"]) for h in v["history"]] == [
+        ("pending_review", None),
+        ("processing", "vetting-user"),
+        ("in_vetting", "otterbot"),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# ArangoLedgerStore, with a fake pyArango database
+# ---------------------------------------------------------------------------
+
+
+class FakeDB:
+    """Records AQL queries; `results` gives what each one returns, in order"""
+
+    def __init__(self, results=(), collections=("otterbot_ledger",)):
+        self.results = list(results)
+        self.collections = set(collections)
+        self.queries = []
+
+    def AQLQuery(self, query, bindVars=None, rawResults=False, batchSize=None):
+        self.queries.append((" ".join(query.split()), bindVars))
+        if "otterbot_ledger" not in self.collections:
+            raise RuntimeError("collection or view not found")
+        r = self.results.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    def reloadCollections(self):
+        pass
+
+    def hasCollection(self, name):
+        return name in self.collections
+
+    def createCollection(self, name):
+        self.collections.add(name)
+
+
+def test_arango_get():
+    db = FakeDB(results=[[{"_key": K1}], []])
+    store = ledger_store.ArangoLedgerStore(db)
+    assert store.get(K1) == {"_key": K1}
+    assert store.get("nope") is None
+    query, bind = db.queries[0]
+    assert "FOR l IN @@ledger FILTER l._key == @key" in query
+    assert bind == {"key": K1, "@ledger": "otterbot_ledger"}
+
+
+def test_arango_missing_collection():
+    db = FakeDB(collections=())
+    store = ledger_store.ArangoLedgerStore(db)
+    assert store.get(K1) is None
+    assert store.requests() == []
+    db.results = [[]]
+    assert store.insert({"_key": K1}) is True  # created the collection, then inserted
+    assert "otterbot_ledger" in db.collections
+
+
+def test_arango_insert_duplicate():
+    db = FakeDB(results=[RuntimeError("unique constraint violated"), [{"_key": K1}]])
+    assert ledger_store.ArangoLedgerStore(db).insert({"_key": K1}) is False
+
+
+def test_arango_transition():
+    db = FakeDB(results=[[{"_key": K1, "status": "request_approved"}], []])
+    store = ledger_store.ArangoLedgerStore(db)
+    args = (K1, "requested", "request_approved", {"status": "request_approved"}, {"decided_by": "x"}, "now")
+    assert store.transition(*args)["status"] == "request_approved"
+    assert store.transition(*args) is None  # no longer at "requested"
+    query, bind = db.queries[0]
+    assert "FILTER l._key == @key AND l.status == @expect" in query
+    assert "MERGE(l.request || {}, @fields)" in query
+    assert bind["expect"] == "requested" and bind["fields"] == {"decided_by": "x"}
