@@ -29,9 +29,16 @@ from validate_email import validate_email
 
 from otter import Otter
 
+from .. import paper_requests
+from ..ledger_store import ArangoLedgerStore
+from .paper_request_pages import paper_request_form
+
 log = logging.getLogger("otter-log")
 
 db = Otter(url=API_URL, username="vetting-user", password=vetting_password)
+
+# paper requests are stored in otterbot's ledger, through this connection
+paper_requests.set_ledger(ArangoLedgerStore(db))
 
 class InvalidInputError(Exception):
     def __init__(self, msg, type=None):
@@ -626,6 +633,9 @@ def show_form(selected_form, tasks, containers=None):
                 tasks
             )
         ).props('type="submit"')
+
+    elif selected_form == 'From a Paper':
+        paper_request_form()
         
 @ui.page(os.path.join(WEB_BASE_URL, "upload"))
 async def upload():
@@ -639,14 +649,14 @@ async def upload():
         # Display the initial
         with ui.grid(rows="auto auto").classes("w-full") as grid:
             selected_tab = ui.toggle(
-                ['Single Object', 'Multiple Objects'],
-                value='Single Object',
+                ['From a Paper', 'Single Object', 'Multiple Objects'],
+                value='From a Paper',
                 on_change=lambda e: show_form(
                     e.value,
                     tasks,
                     containers=grid
                 )
-            ).style("width: 26.25%")
+            ).classes("w-fit")
             
             show_form(selected_tab.value, tasks)
             
