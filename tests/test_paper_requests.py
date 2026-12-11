@@ -267,7 +267,7 @@ def test_otterbot_statuses_are_known():
         ("rejected_triage", ("declined", "rejected_triage")),
         ("no_machine_data", ("declined", "no_machine_data")),
         ("needs_human", ("failed", "needs_human")),
-        ("failed", ("processing", None)),  # otterbot retries it on its next run
+        ("failed", ("failed", "error")),  # a request runs once
         ("awaiting_refereed", None),
         ("something_new", None),
         (None, None),
@@ -276,10 +276,37 @@ def test_otterbot_statuses_are_known():
 def test_visitor_status(ledger_status, expected):
     got = pr.visitor_status(ledger_status, {"note": "n"})
     assert (got[:2] if got else None) == expected
-    if ledger_status == "failed":
-        assert "retry" in got[2]
     if ledger_status == "request_declined":
         assert got[2] == "n"
+
+
+def test_a_failure_otterbot_found_itself_is_retried():
+    # no request: the weekly run tries the paper again
+    status, reason, note = pr.visitor_status("failed", None)
+    assert (status, reason) == ("processing", None) and "retry" in note
+
+
+def test_view_of_a_failed_request():
+    entry = {
+        "_key": K1,
+        "status": "failed",
+        "error": "OSError: arXiv down",
+        "history": [
+            {"status": "requested", "at": "t0"},
+            {"status": "request_approved", "at": "t1", "by": "admin"},
+            {"status": "candidate", "at": "t2"},
+            {"status": "failed", "at": "t3"},
+        ],
+        "request": {"submitted_text": S1, "created": "t0"},
+    }
+    v = pr.view(entry)
+    assert (v["status"], v["reason"], v["note"]) == ("failed", "error", None)
+    assert [h["status"] for h in v["history"]] == [
+        "pending_review",
+        "processing",
+        "failed",
+    ]
+    assert "arXiv down" not in str(v)  # the error stays in the ledger
 
 
 def test_every_known_ledger_status_but_awaiting_refereed_maps():

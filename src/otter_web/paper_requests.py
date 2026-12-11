@@ -442,7 +442,8 @@ REQUEST_STATUSES = (REQUESTED, REQUEST_DECLINED, REQUEST_APPROVED)
 # every ledger status this module understands; otterbot's must all be in here
 KNOWN_LEDGER_STATUSES = set(LEDGER_TO_REQUEST) | set(REQUEST_STATUSES) | {"awaiting_refereed"}
 
-# otterbot retries a paper that failed on its next run
+# otterbot's weekly run retries a paper it found itself and failed on; a request
+# runs once, and its failure is final
 _RETRIED_NOTE = "otterbot hit an error on this paper earlier and will retry it on its next run."
 
 _ledger = None
@@ -488,6 +489,8 @@ def visitor_status(
     if ledger_status == REQUEST_APPROVED:
         return PROCESSING, None, None
     if ledger_status == "failed":
+        if request:
+            return FAILED, "error", None
         return PROCESSING, None, _RETRIED_NOTE
     mapped = status_from_ledger(ledger_status) if ledger_status else None
     return (mapped[0], mapped[1], None) if mapped else None
