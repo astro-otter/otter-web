@@ -29,9 +29,23 @@ from validate_email import validate_email
 
 from otter import Otter
 
+from .. import paper_requests
+from .paper_request_pages import paper_request_form
+
 log = logging.getLogger("otter-log")
 
 db = Otter(url=API_URL, username="vetting-user", password=vetting_password)
+
+
+def _otterbot_ledger_entry(key):
+    """otterbot's ledger document for this key (an arXiv ID), or None"""
+    res = list(db.AQLQuery(
+        "FOR l IN otterbot_ledger FILTER l._key == @key RETURN l",
+        bindVars={"key": key}, rawResults=True,
+    ))
+    return res[0] if res else None
+
+paper_requests.set_ledger_reader(_otterbot_ledger_entry)
 
 class InvalidInputError(Exception):
     def __init__(self, msg, type=None):
@@ -626,6 +640,9 @@ def show_form(selected_form, tasks, containers=None):
                 tasks
             )
         ).props('type="submit"')
+
+    elif selected_form == 'From a Paper':
+        paper_request_form()
         
 @ui.page(os.path.join(WEB_BASE_URL, "upload"))
 async def upload():
@@ -639,14 +656,14 @@ async def upload():
         # Display the initial
         with ui.grid(rows="auto auto").classes("w-full") as grid:
             selected_tab = ui.toggle(
-                ['Single Object', 'Multiple Objects'],
+                ['Single Object', 'Multiple Objects', 'From a Paper'],
                 value='Single Object',
                 on_change=lambda e: show_form(
                     e.value,
                     tasks,
                     containers=grid
                 )
-            ).style("width: 26.25%")
+            ).classes("w-fit")
             
             show_form(selected_tab.value, tasks)
             

@@ -10,6 +10,7 @@ from ..config import vetting_password, WEB_BASE_URL
 from ..theme import frame
 from .upload import db as vetting_db  # Otter connection as the vetting user
 from .transient_pages import plot_lightcurve, _load_phot, ADS_BASE_URL, suppress_logger
+from .paper_request_pages import paper_requests_admin
 from .vetting_util import (
     summarize, parse_submitter, is_approved, references, find_match,
     approve_dataset, photometry_rows, APPROVED_TAG,
@@ -173,6 +174,8 @@ async def vetting() -> None:
     all_rows = []
 
     with frame():
+        paper_requests_admin(app.storage.user.get("username"))
+        ui.separator()
         ui.label("Datasets to be Vetted").classes("text-h5")
         ui.markdown(
             "Click a name to review it (light curve, photometry table, JSON). "
