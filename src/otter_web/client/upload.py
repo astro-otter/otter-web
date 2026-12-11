@@ -649,8 +649,8 @@ async def upload():
         # Display the initial
         with ui.grid(rows="auto auto").classes("w-full") as grid:
             selected_tab = ui.toggle(
-                ['Single Object', 'Multiple Objects', 'From a Paper'],
-                value='Single Object',
+                ['From a Paper', 'Single Object', 'Multiple Objects'],
+                value='From a Paper',
                 on_change=lambda e: show_form(
                     e.value,
                     tasks,
