@@ -228,21 +228,9 @@ def plot_lightcurve(phot, obs_label, plot, meta, show_limits=True):
     except Exception as e:
         logger.error(f"Error in plot_lightcurve: {e}", exc_info=True)
     
-def plot_sed(phot, plot, meta):
+def plot_sed(phot, plot, meta, dt=DELTA_T, start_time=MIN_T, end_time=MAX_T, xaxis=XAXIS):
 
     logger.info(f"plot_sed called: phot type={type(phot)}, phot len={len(phot) if phot is not None else 'None'}")
-    
-    global DELTA_T
-    dt = DELTA_T
-
-    global MIN_T
-    start_time = MIN_T
-
-    global MAX_T
-    end_time = MAX_T
-
-    global XAXIS
-    xaxis = XAXIS
 
     try:
         plot.figure.data = []
@@ -309,7 +297,7 @@ def plot_sed(phot, plot, meta):
         fig.update_layout(
             dict(
                 xaxis = dict(
-                    title=XAXIS,
+                    title=xaxis,
                     type = "log",
                     exponentformat  = exp_form
                 ),
@@ -517,26 +505,6 @@ def generate_property_table(meta):
     table.add_slot("body-cell-ref", '<q-td v-html="props.row.ref"></q-td>')
 
     return table
-
-def _update_global_delta_t(new_delta_t, *args, **kwargs):
-    global DELTA_T
-    DELTA_T = new_delta_t
-    plot_sed(*args, **kwargs)
-
-def _update_global_min_t(new_min_t, *args, **kwargs):
-    global MIN_T
-    MIN_T = new_min_t
-    plot_sed(*args, **kwargs)
-
-def _update_global_max_t(new_max_t, *args, **kwargs):
-    global MAX_T
-    MAX_T = new_max_t
-    plot_sed(*args, **kwargs)
-
-def _update_global_xaxis(new_xaxis, *args, **kwargs):
-    global XAXIS
-    XAXIS = new_xaxis
-    plot_sed(*args, **kwargs)
 
 # dustmaps' web query has no request timeout, so a hung call can tie up its thread
 # for minutes. Give it its own small pool so it can't starve the shared one.
@@ -1035,10 +1003,6 @@ async def _add_aladin_viewer(dataset, aladin_container, fov_deg):
 @ui.page(os.path.join(WEB_BASE_URL, 'transient', '{transient_default_name}'))
 async def transient_subpage(transient_default_name:str):
 
-    global DELTA_T
-    global MIN_T
-    global MAX_T
-
     logger.info("Loading metadata...")
     # query_private merges in json files from the configured local datadir. It
     # is off unless OTTER_PRIVATE_DATADIR is set, because it reads the
@@ -1257,17 +1221,25 @@ async def transient_subpage(transient_default_name:str):
                     ui.label("Spectral Energy Distribution").classes("text-h6")
 
                     sed_plot = ui.plotly(go.Figure())
-                    
+
+                    # settings live on this page, so one visitor's choices
+                    # don't change anyone else's plot
+                    def redraw_sed():
+                        plot_sed(
+                            allphot,
+                            sed_plot,
+                            dataset,
+                            dt=dt_input.value,
+                            start_time=mintime_input.value,
+                            end_time=maxtime_input.value,
+                            xaxis=xaxis_select.value,
+                        )
+
                     with ui.row():
                         dt_input = ui.number(
                             label="dt = ",
                             value=DELTA_T,
-                            on_change=lambda e : _update_global_delta_t(
-                                e.value,
-                                allphot,
-                                sed_plot,
-                                dataset
-                            )
+                            on_change=lambda e : redraw_sed()
                         )
                         with dt_input.add_slot("prepend"):
                             with ui.icon("help"):
@@ -1276,12 +1248,7 @@ async def transient_subpage(transient_default_name:str):
                         mintime_input =  ui.number(
                             label="Min. Time = ",
                             value=MIN_T,
-                            on_change=lambda e:_update_global_min_t(
-                                e.value,
-                                allphot,
-                                sed_plot,
-                                dataset
-                            )
+                            on_change=lambda e : redraw_sed()
                         )
                         with mintime_input.add_slot("prepend"):
                             with ui.icon("help"):
@@ -1290,34 +1257,20 @@ async def transient_subpage(transient_default_name:str):
                         maxtime_input = ui.number(
                             label="Max. Time = ",
                             value=MAX_T,
-                            on_change=lambda e:_update_global_max_t(
-                                e.value,
-                                allphot,
-                                sed_plot,
-                                dataset
-                            )
+                            on_change=lambda e : redraw_sed()
                         )
                         with maxtime_input.add_slot("prepend"):
                             with ui.icon("help"):
                                 ui.tooltip("The maximum time to consider when grouping the dataset.")
 
-                        ui.select(
+                        xaxis_select = ui.select(
                             ["Observed Frequency [GHz]", "Observed Wavelength [nm]"],
-                            value = "Observed Frequency [GHz]",
+                            value = XAXIS,
                             label='x-axis',
-                            on_change=lambda e : _update_global_xaxis(
-                                e.value,
-                                allphot,
-                                sed_plot,
-                                dataset
-                            )
+                            on_change=lambda e : redraw_sed()
                         )
-                        
-                    plot_sed(
-                        allphot,
-                        sed_plot,
-                        dataset
-                    )
+
+                    redraw_sed()
 
 
             # Blackbody fits: their own section, off until the user turns them on
