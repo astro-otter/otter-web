@@ -427,8 +427,10 @@ def arxiv_url(arxiv_id: str) -> str:
 #   request_declined   an admin declined
 #   request_approved   an admin approved; otterbot's requests job will read it
 #
-#   request: {submitted_text, identifier, paper, created,
+#   request: {submitted_text, identifier, paper, created, submitter,
 #             decided_by, decided_at, note}
+#   submitter: {name, email, is_author}: who asked. Only admins see it (on
+#             /vetting); the status page is public, so it never shows it.
 #
 # After approval otterbot's own statuses take over (candidate ... uploaded), and
 # visitor_status() works out what the visitor sees from the entry. The ledger is
@@ -509,8 +511,11 @@ def _paper_details(entry: dict) -> dict:
     }
 
 
-def view(entry: dict) -> dict:
-    """What the pages show for a ledger entry"""
+def view(entry: dict, private: bool = False) -> dict:
+    """
+    What the pages show for a ledger entry. private adds who asked, for the
+    admin section; the public status page must never get it.
+    """
     req = entry.get("request") or {}
     # a status otterbot added after this code was written: assume it is working
     status, reason, note = visitor_status(entry.get("status"), req) or (PROCESSING, None, None)
@@ -536,6 +541,7 @@ def view(entry: dict) -> dict:
         "updated": entry.get("updated"),
         "history": history,
         "requested": bool(req),
+        **({"submitter": req.get("submitter")} if private else {}),
     }
 
 
@@ -551,20 +557,44 @@ def get(request_id: str) -> dict | None:
 
 
 def list_requests(status: str | None = None) -> list[dict]:
-    """Requests made by visitors, newest first, optionally only with this visitor status"""
+    """
+    Requests made by visitors, newest first, optionally only with this visitor
+    status. For admins: each includes who asked.
+    """
     try:
         entries = _store().requests()
     except LedgerUnavailable:
         raise
     except Exception as e:
         raise LedgerUnavailable(str(e)) from e
-    views = [view(e) for e in entries]
+    views = [view(e, private=True) for e in entries]
     return [v for v in views if status is None or v["status"] == status]
 
 
 # ---------------------------------------------------------------------------
 # a visitor submits a paper
 # ---------------------------------------------------------------------------
+
+
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def check_submitter(name: str | None, email: str | None, is_author) -> tuple[dict | None, str | None]:
+    """
+    (submitter, None) for the details the form asked for, or (None, what to fix).
+    The email is only checked for its format: nothing is sent to it.
+    """
+    name = (name or "").strip()
+    email = (email or "").strip()
+    if not name:
+        return None, "Please enter your name."
+    if not email:
+        return None, "Please enter your email address."
+    if len(email) > 254 or not _EMAIL.match(email):
+        return None, "Please enter a valid email address."
+    if is_author not in (True, False):
+        return None, "Please say whether you are an author of this paper."
+    return {"name": name[:200], "email": email, "is_author": is_author}, None
 
 
 @dataclass
@@ -589,10 +619,13 @@ def _existing(entry: dict) -> Submission:
     return Submission(request=view(entry), earlier=has_request, from_ledger=not has_request)
 
 
-def submit(text: str, token: str | None = None, session=None) -> Submission:
+def submit(
+    text: str, token: str | None = None, session=None, *, submitter: dict | None = None
+) -> Submission:
     """
-    Handle the text a visitor pasted: read the identifier, look the paper up in
-    ADS, then in this order
+    Handle the text a visitor pasted, with who they are (name, email, is_author;
+    see check_submitter): read the identifier, look the paper up in ADS, then in
+    this order
 
       1. no arXiv version                       -> say so; nothing is saved
       2. the paper is in otterbot's ledger      -> show that entry (an earlier
@@ -600,6 +633,10 @@ def submit(text: str, token: str | None = None, session=None) -> Submission:
       3. not refereed                           -> say so; nothing is saved
       4. otherwise                              -> save a request for review
     """
+    who = submitter or {}
+    submitter, problem = check_submitter(who.get("name"), who.get("email"), who.get("is_author"))
+    if problem:
+        return Submission(error=problem)
     try:
         ident = identify(text)
     except InvalidIdentifier as e:
@@ -638,6 +675,7 @@ def submit(text: str, token: str | None = None, session=None) -> Submission:
             "identifier": asdict(ident),
             "paper": asdict(info),
             "created": now,
+            "submitter": submitter,
             "decided_by": None,
             "decided_at": None,
             "note": None,

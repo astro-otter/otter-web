@@ -100,15 +100,25 @@ def paper_request_form():
             "the sample DOIs 10.0000/otter.sample.1 to .4 can be looked up."
         ).classes("text-orange text-body2")
 
-    with ui.row().classes("items-start w-full"):
-        text = (
-            ui.input(
-                "DOI, arXiv ID, or ADS link",
-                placeholder="e.g. 10.3847/1538-4357/abc123 or https://arxiv.org/abs/2401.01234",
-            )
-            .props("clearable")
-            .classes("w-[36rem]")
+    text = (
+        ui.input(
+            "DOI, arXiv ID, or ADS link*",
+            placeholder="e.g. 10.3847/1538-4357/abc123 or https://arxiv.org/abs/2401.01234",
         )
+        .props("clearable")
+        .classes("w-[36rem]")
+    )
+    with ui.row().classes("items-start"):
+        name = ui.input("Your name*").classes("w-[17rem]")
+        email = ui.input("Your email address*").classes("w-[18rem]")
+    with ui.row().classes("items-center"):
+        ui.label("Are you an author of this paper?*").classes("text-body1")
+        author = ui.radio({True: "Yes", False: "No"}).props("inline")
+    ui.label(
+        "Only the OTTER team sees your name and email address; they are not shown "
+        "on the request's status page."
+    ).classes("text-body2 text-grey-7")
+    with ui.row():
         submit = ui.button("Submit")
     feedback = ui.label("").classes("text-body1")
 
@@ -124,7 +134,8 @@ def paper_request_form():
 
         submit.props("loading")
         try:
-            result = await run.io_bound(pr.submit, text.value)
+            who = {"name": name.value, "email": email.value, "is_author": author.value}
+            result = await run.io_bound(pr.submit, text.value, submitter=who)
         finally:
             submit.props(remove="loading")
 
@@ -231,17 +242,20 @@ def paper_requests_admin(username: str | None = None):
         {"name": "citation", "label": "Author, year, journal", "field": "citation", "align": "left"},
         {"name": "links", "label": "Links", "field": "bibcode", "align": "left"},
         {"name": "submitted_text", "label": "Submitted as", "field": "submitted_text", "align": "left"},
+        {"name": "submitter", "label": "Requested by", "field": "submitter_name", "align": "left"},
         {"name": "actions", "label": "", "field": "id"},
     ]
     recent_columns = [
         {"name": "updated", "label": "Updated", "field": "updated", "sortable": True, "align": "left"},
         {"name": "title", "label": "Paper", "field": "title", "align": "left"},
         {"name": "status", "label": "Status", "field": "status_label", "align": "left"},
+        {"name": "submitter", "label": "Requested by", "field": "submitter_name", "align": "left"},
         {"name": "note", "label": "Note", "field": "note", "align": "left"},
     ]
 
     def row(r):
         p = r["paper"]
+        who = r.get("submitter") or {}
         return {
             "id": r["id"],
             "created": _when(r["created"]),
@@ -259,6 +273,10 @@ def paper_requests_admin(username: str | None = None):
             + (f" ({r['reason']})" if r.get("reason") else ""),
             "color": STATUS_COLORS[r["status"]],
             "note": r.get("note") or "",
+            # requests from before the form asked have no submitter
+            "submitter_name": who.get("name") or "",
+            "submitter_email": who.get("email") or "",
+            "submitter_author": {True: "author", False: "not an author"}.get(who.get("is_author"), ""),
         }
 
     with ui.expansion("Paper Requests", icon="article", value=True).classes("w-full").props(
@@ -284,6 +302,13 @@ def paper_requests_admin(username: str | None = None):
               <a v-if="props.row.arxiv_url" :href="props.row.arxiv_url" target="_blank" class="text-primary">arXiv:{{ props.row.arxiv_id }}</a>
             </q-td>
         """)
+        pending.add_slot("body-cell-submitter", r"""
+            <q-td :props="props">
+              <div>{{ props.value }}</div>
+              <a v-if="props.row.submitter_email" :href="'mailto:' + props.row.submitter_email" class="text-primary">{{ props.row.submitter_email }}</a>
+              <div v-if="props.row.submitter_author" class="text-grey-7">{{ props.row.submitter_author }}</div>
+            </q-td>
+        """)
         pending.add_slot("body-cell-actions", r"""
             <q-td :props="props">
               <q-btn dense color="green" label="Approve" class="q-mr-xs" @click="() => $parent.$emit('approve', props.row)" />
@@ -299,6 +324,13 @@ def paper_requests_admin(username: str | None = None):
         )
         recent.add_slot("body-cell-title", r"""
             <q-td :props="props"><a :href="props.row.url" target="_blank" class="text-primary">{{ props.value }}</a></q-td>
+        """)
+        recent.add_slot("body-cell-submitter", r"""
+            <q-td :props="props">
+              <div>{{ props.value }}</div>
+              <a v-if="props.row.submitter_email" :href="'mailto:' + props.row.submitter_email" class="text-primary">{{ props.row.submitter_email }}</a>
+              <div v-if="props.row.submitter_author" class="text-grey-7">{{ props.row.submitter_author }}</div>
+            </q-td>
         """)
         recent.add_slot("body-cell-status", r"""
             <q-td :props="props"><q-badge :color="props.row.color">{{ props.value }}</q-badge></q-td>

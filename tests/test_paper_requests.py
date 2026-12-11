@@ -351,6 +351,13 @@ def test_view_of_unknown_status_shows_processing():
 
 S1 = "10.0000/otter.sample.1"  # refereed, arXiv 9901.00001
 K1 = "9901.00001"
+WHO = {"name": "Ada Lovelace", "email": "ada@example.edu", "is_author": True}
+
+
+def submit(text, **kw):
+    """pr.submit with a visitor's details filled in"""
+    kw.setdefault("submitter", WHO)
+    return pr.submit(text, **kw)
 
 
 @pytest.fixture
@@ -363,20 +370,20 @@ def ledger(monkeypatch):
 
 
 def test_submit_errors(ledger):
-    assert "recognise" in pr.submit("hello").error
-    assert "has no paper" in pr.submit("10.1093/mnras/stab1234").error
-    assert "no arXiv version" in pr.submit("10.0000/otter.sample.2").error
-    assert "not refereed" in pr.submit("10.0000/otter.sample.3").error
+    assert "recognise" in submit("hello").error
+    assert "has no paper" in submit("10.1093/mnras/stab1234").error
+    assert "no arXiv version" in submit("10.0000/otter.sample.2").error
+    assert "not refereed" in submit("10.0000/otter.sample.3").error
     assert ledger.entries == {}  # nothing saved
 
 
 def test_submit_ads_down(ledger):
     s = FakeSession(exc=ConnectionError("down"))
-    assert "could not reach NASA ADS" in pr.submit(S1, token="t", session=s).error
+    assert "could not reach NASA ADS" in submit(S1, token="t", session=s).error
 
 
 def test_submit_saves_a_ledger_entry(ledger):
-    res = pr.submit(S1)
+    res = submit(S1)
     assert res.created and not res.earlier and not res.from_ledger
     assert res.request["id"] == K1
     assert res.request["status"] == "pending_review"
@@ -390,11 +397,50 @@ def test_submit_saves_a_ledger_entry(ledger):
     assert e["request"]["identifier"] == {"kind": "doi", "value": S1}
     assert e["request"]["paper"]["arxiv_id"] == K1
     assert e["request"]["decided_by"] is None
+    assert e["request"]["submitter"] == WHO
+
+
+@pytest.mark.parametrize(
+    "who, problem",
+    [
+        (None, "your name"),
+        ({"name": " ", "email": "a@b.edu", "is_author": True}, "your name"),
+        ({"name": "A", "email": "", "is_author": True}, "your email"),
+        ({"name": "A", "email": "not-an-address", "is_author": True}, "valid email"),
+        ({"name": "A", "email": "a@b", "is_author": True}, "valid email"),
+        ({"name": "A", "email": "a b@c.edu", "is_author": True}, "valid email"),
+        ({"name": "A", "email": "a@b.edu", "is_author": None}, "author"),
+    ],
+)
+def test_submit_needs_the_visitors_details(ledger, who, problem):
+    res = pr.submit(S1, submitter=who)
+    assert problem in res.error and not res.created
+    assert ledger.entries == {}
+
+
+def test_submitter_details_are_cleaned():
+    who, problem = pr.check_submitter("  Ada  ", " ada@example.edu ", False)
+    assert problem is None
+    assert who == {"name": "Ada", "email": "ada@example.edu", "is_author": False}
+
+
+def test_only_admins_see_who_asked(ledger):
+    submit(S1)
+    assert "submitter" not in pr.get(K1)  # the public status page
+    assert "ada@example.edu" not in str(pr.get(K1))
+    assert pr.list_requests()[0]["submitter"] == WHO  # the admin section
+
+
+def test_a_repeat_request_keeps_the_first_visitors_details(ledger):
+    submit(S1)
+    other = {"name": "B", "email": "b@example.org", "is_author": False}
+    assert submit(S1, submitter=other).earlier
+    assert ledger.entries[K1]["request"]["submitter"] == WHO
 
 
 def test_submit_again_shows_the_same_request(ledger):
-    first = pr.submit(S1)
-    again = pr.submit("arxiv.org/abs/9901.00001v2")
+    first = submit(S1)
+    again = submit("arxiv.org/abs/9901.00001v2")
     assert again.earlier and not again.created
     assert again.request["id"] == first.request["id"]
     assert len(ledger.entries) == 1
@@ -414,7 +460,7 @@ def test_submit_again_shows_the_same_request(ledger):
 def test_submit_paper_otterbot_handled(ledger, ledger_status, status, reason):
     entry = {"_key": K1, "status": ledger_status, "history": [{"status": ledger_status, "at": "t"}]}
     ledger.entries[K1] = dict(entry)
-    res = pr.submit(S1)
+    res = submit(S1)
     assert res.from_ledger and not res.created and not res.earlier
     assert (res.request["status"], res.request["reason"]) == (status, reason)
     assert ledger.entries[K1] == entry  # nothing written
@@ -427,7 +473,7 @@ def test_submit_awaiting_refereed_becomes_a_request(ledger):
         "history": [{"status": "awaiting_refereed", "at": "t0"}],
         "warnings": ["kept"],
     }
-    res = pr.submit(S1)
+    res = submit(S1)
     assert res.created and res.request["status"] == "pending_review"
     e = ledger.entries[K1]
     assert e["status"] == "requested"
@@ -445,7 +491,7 @@ def test_submit_race_shows_the_other_request(ledger, monkeypatch):
         return real_insert(doc)
 
     monkeypatch.setattr(ledger, "insert", insert_after_someone_else)
-    res = pr.submit(S1)
+    res = submit(S1)
     assert res.earlier and not res.created
     assert res.request["submitted_text"] == "other"
 
@@ -453,7 +499,7 @@ def test_submit_race_shows_the_other_request(ledger, monkeypatch):
 def test_submit_without_ledger(monkeypatch):
     monkeypatch.delenv("ADS_DEV_KEY", raising=False)
     monkeypatch.setattr(pr, "_ledger", None)
-    assert "cannot take paper requests" in pr.submit(S1).error
+    assert "cannot take paper requests" in submit(S1).error
 
 
 def test_submit_ledger_down(ledger, monkeypatch):
@@ -461,11 +507,11 @@ def test_submit_ledger_down(ledger, monkeypatch):
         raise RuntimeError("connection refused")
 
     monkeypatch.setattr(ledger, "get", broken)
-    assert "cannot take paper requests" in pr.submit(S1).error
+    assert "cannot take paper requests" in submit(S1).error
 
 
 def test_get_and_list(ledger):
-    pr.submit(S1)
+    submit(S1)
     ledger.entries["2001.01409"] = {"_key": "2001.01409", "status": "uploaded", "history": []}
     assert pr.get(K1)["status"] == "pending_review"
     assert pr.get("2001.01409")["requested"] is False
@@ -483,7 +529,7 @@ def test_get_ledger_down(ledger, monkeypatch):
 
 
 def test_approve(ledger):
-    pr.submit(S1)
+    submit(S1)
     v = pr.approve(K1, by="vetting-user")
     assert v["status"] == "processing"
     e = ledger.entries[K1]
@@ -499,7 +545,7 @@ def test_approve(ledger):
 
 
 def test_decline_with_note(ledger):
-    pr.submit(S1)
+    submit(S1)
     v = pr.decline(K1, note="  data is only in a figure ", by="vetting-user")
     assert (v["status"], v["reason"], v["note"]) == ("declined", "admin", "data is only in a figure")
     assert ledger.entries[K1]["status"] == "request_declined"
@@ -513,7 +559,7 @@ def test_decide_missing(ledger):
 
 def test_request_history_after_otterbot(ledger):
     """What the visitor sees once otterbot has worked on an approved request"""
-    pr.submit(S1)
+    submit(S1)
     pr.approve(K1, by="vetting-user")
     e = ledger.entries[K1]
     e["history"] += [{"status": "candidate", "at": "t4"}, {"status": "uploaded", "at": "t5"}]
