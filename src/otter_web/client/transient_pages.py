@@ -27,6 +27,8 @@ from itertools import cycle
 
 YAXES_IS_REVERSED = False
 SNR_THRESHOLD = 1
+# skip the darkest ends of the jet colormap so every band shows in dark mode too
+JET_RANGE = (0.1, 0.9)
 ADS_BASE_URL = "https://ui.adsabs.harvard.edu/abs/"
 ALLOWED_NON_BIBS = {
     "TNS",
@@ -140,7 +142,7 @@ def plot_lightcurve(phot, obs_label, plot, meta, show_limits=True,
             ]
 
         cmap = mpl.colormaps['jet']
-        colors = cmap(np.linspace(0, 1, len(groups)))
+        colors = cmap(np.linspace(*JET_RANGE, len(groups)))
 
         for i, (((obs_type, band), grp_all), c) in enumerate(zip(groups, colors)):
 
@@ -265,7 +267,7 @@ def plot_sed(phot, plot, meta, dt=DELTA_T, start_time=MIN_T, end_time=MAX_T, xax
 
         cmap = mpl.colormaps['jet']
         n_lines = int(abs(max_t - min_t) // dt)
-        colors = cmap(np.linspace(0, 1, n_lines))
+        colors = cmap(np.linspace(*JET_RANGE, n_lines))
 
         color_idx = 0 
         curr_time = start_time
@@ -681,7 +683,8 @@ def plot_spectra_panel(spec, plot, normalize=True, offset_step=0.0, show_err=Fal
         wave_units = "Angstrom"
         flux_unit_labels = set()
 
-        colors = cycle(mpl.colormaps["viridis"](np.linspace(0, 0.9, 8)))
+        # start past viridis's near-black purple so it shows in dark mode too
+        colors = cycle(mpl.colormaps["viridis"](np.linspace(0.2, 0.9, 8)))
 
         for i, (_, row) in enumerate(spec.iterrows()):
             wave = np.asarray(row["wavelength"], dtype=float)
@@ -926,7 +929,7 @@ def plot_blackbody(bb, plot, meta):
         lum_factor = 4 * np.pi * d_l**2 * (1 + z)
 
         cmap = mpl.colormaps["jet"]
-        colors = cmap(np.linspace(0, 1, max(len(res), 2)))
+        colors = cmap(np.linspace(*JET_RANGE, max(len(res), 2)))
 
         for i, (_, row) in enumerate(res.iterrows()):
             color = mpl.colors.to_hex(colors[i])
