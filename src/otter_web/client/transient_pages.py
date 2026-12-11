@@ -36,6 +36,11 @@ NED_CONE_URL = (
     "&in_csys=Equatorial&in_equinox=J2000&ra={ra:.7f}d&dec={dec:.7f}d"
     "&radius=0.02&Z_CONSTRAINT=Unconstrained"
 )
+# Legacy Survey sky viewer centred on, and marking, a position
+LEGACY_VIEWER_URL = (
+    "https://www.legacysurvey.org/viewer?ra={ra:.7f}&dec={dec:.7f}"
+    "&zoom=16&mark={ra:.7f},{dec:.7f}"
+)
 ALLOWED_NON_BIBS = {
     "TNS",
     "ASAS-SN",
@@ -575,10 +580,16 @@ def generate_host_card(meta, max_hosts=3):
                             f'<u><a href="{NED_CONE_URL.format(ra=host_coord.ra.deg, dec=host_coord.dec.deg)}"'
                             + f' target="_blank">{rows[0][1]}</a></u>'
                         )
-                    rows.append((
-                        "Coordinate",
+                    coord_str = (
                         host_coord.to_string("hmsdms", precision=2)
                         + f" ({host_coord.to_string('decimal', precision=4)})"
+                    )
+                    legacy_url = LEGACY_VIEWER_URL.format(
+                        ra=host_coord.ra.deg, dec=host_coord.dec.deg
+                    )
+                    rows.append((
+                        "Coordinate",
+                        f'<u><a href="{legacy_url}" target="_blank">{coord_str}</a></u>'
                     ))
                     offset = meta.get_skycoord().separation(host_coord).arcsec
                     rows.append(("Offset", f"{offset:.2f}″"))
