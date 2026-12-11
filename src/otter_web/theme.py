@@ -84,5 +84,5 @@ def frame(drawer=None):
     ) as footer:  # "transparent border-t text-dark q-px-md q-mx-md"):
         ui.label("Copyright OTTER 2024")
 
-    with ui.column().classes("w-full p-8 lg:p-16 max-w-[1250px] mx-auto"):
+    with ui.column().classes("w-full px-4 py-6 lg:px-8 max-w-[1800px] mx-auto"):
         yield
