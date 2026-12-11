@@ -452,9 +452,9 @@ def collect_photometry(set_values):
     * `date_max`: The last observation date for when observations have been binned. If provided, `date_min` is required.
     * `sigma`: Significance of the upperlimit (if it is an upperlimit).
     * `instrument`: The instrument used to collect this data.
-    * `phot_type`: is the photometry PSF, Aperature, or synthetic.
+    * `phot_type`: is the photometry PSF, Aperture, or synthetic.
     * `exptime`: The exposure time
-    * `aperature`: The aperature diameter in arcseconds, if aperature photometry.
+    * `aperture`: The aperture diameter in arcseconds, if aperture photometry.
     * `observer`: Name of the observer for this point.
     * `reducer`: Name of the person who reduced this data point.
     * `pipeline`: Name and version of the pipeline used to reduce this data.
