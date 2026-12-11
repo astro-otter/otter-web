@@ -637,7 +637,7 @@ async def upload():
         ui.label("Upload Data to OTTER").classes("col-span-5 text-h4")
 
         # Display the initial
-        with ui.grid(rows="auto auto").classes("w-full") as grid:
+        with ui.grid(rows="auto auto").classes("w-full max-w-4xl") as grid:
             selected_tab = ui.toggle(
                 ['Single Object', 'Multiple Objects'],
                 value='Single Object',
@@ -646,7 +646,7 @@ async def upload():
                     tasks,
                     containers=grid
                 )
-            ).style("width: 26.25%")
+            ).classes("w-fit")
             
             show_form(selected_tab.value, tasks)
             

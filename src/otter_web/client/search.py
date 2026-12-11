@@ -36,7 +36,7 @@ async def search():
                 ['Search Form', 'AQL Query'],
                 value='Search Form',
                 on_change=lambda e: partial_show_form(e.value, containers=grid)
-            ).style("width:20.8%")
+            ).classes("w-fit")
             
             partial_show_form(selected_tab.value)
 
