@@ -165,42 +165,6 @@ def plot_lightcurve(phot, obs_label, plot, meta, show_limits=True):
                 ).mjd - 10
         else:
             disc_date = disc_date.mjd
-        date_range = (
-            max(
-                Time(disc_date - 2*365, format="mjd").iso,
-                Time(
-                    min(Time(
-                        phot.converted_date.astype(str).tolist(),
-                        format="iso"
-                    )).mjd - 50,
-                    format="mjd"
-                ).iso
-            ),
-            min(
-                Time(disc_date + 365*8, format="mjd").iso,
-                Time(
-                    max(Time(
-                        phot.converted_date.astype(str).tolist(),
-                        format="iso"
-                    )).mjd + 50,
-                    format="mjd"
-                ).iso
-            )
-        ) # -2 < t/years < 8
-
-        fluxes = phot[~phot.upperlimit].converted_flux
-        outlier_limit = 5*np.std(fluxes)
-        flux_mean = np.mean(fluxes)
-        if yaxis_type == "log":
-            phot_range = (
-                max(0, flux_mean - outlier_limit),
-                np.log10(flux_mean + outlier_limit)
-            )
-        else:
-            phot_range = (
-                max(-1, flux_mean - outlier_limit),
-                flux_mean + outlier_limit
-            )
 
         # update the axis with labels and ranges
         fig.update_layout(
