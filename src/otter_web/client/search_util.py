@@ -438,7 +438,7 @@ def raw_aql_query(post_table):
         on_change=lambda e : post_table.refresh(
             [r for r in db.AQLQuery(e.value, rawResults=True)]
         )
-    ).classes("w-full")
+    ).classes("w-full max-w-4xl")
     
 # Function to switch between forms
 def show_form(selected_form, search_results, post_table, containers=None):
