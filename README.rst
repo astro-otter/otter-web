@@ -75,3 +75,28 @@ Recap of getting up and running
 2. Install the package
 3. `cd otter-web` and start the API server: `uvicorn otter_web.server.api:app --reload --port=10202`
 4. In a new terminal window, `cd otter-web/scripts` and start the front-end server: `python start.py`.
+
+Querying OTTER from AI agents (MCP)
+-----------------------------------
+
+The website also serves a read-only `Model Context Protocol <https://modelcontextprotocol.io>`_
+server at ``/mcp`` (streamable HTTP), so agents such as Claude Code can answer questions like
+"give me all TDEs closer than redshift 0.1" or "give me the radio data of TDEs with known
+discovery dates and redshifts". Add it to Claude Code with:
+
+.. code-block:: bash
+
+    claude mcp add --transport http otter https://otter.idies.jhu.edu/mcp
+
+It provides four tools (see ``src/otter_web/mcp_server.py``):
+
+- ``search_transients``: find objects by name, cone search, classification, redshift,
+  declination, spectroscopic classification, photometry coverage (radio, UV/optical/IR,
+  X-ray, or UV/optical/IR separately), and known discovery date or redshift.
+- ``get_photometry``: cleaned, unit-converted photometry for the matching objects, with a
+  link to the full table as CSV.
+- ``find_by_peak_magnitude``: objects whose brightest observed AB magnitude passes a cut.
+- ``run_aql``: read-only AQL for anything the other tools cannot express.
+
+Set ``OTTER_WEB_PUBLIC_URL`` (default ``https://otter.idies.jhu.edu``) to the site's public
+address so that CSV download links point to the right host.

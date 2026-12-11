@@ -9,6 +9,10 @@ import os
 API_URL = os.environ.get("ARANGO_URL", "http://localhost:8529")
 print(f"Connecting to {API_URL}")
 WEB_BASE_URL = "/"
+
+# public address of the website, used to build absolute links (e.g. CSV
+# downloads) returned by the MCP server
+OTTER_WEB_PUBLIC_URL = os.environ.get("OTTER_WEB_PUBLIC_URL", "https://otter.idies.jhu.edu")
 print(f"The WEB_BASE_URL for the app is set to {WEB_BASE_URL}")
 
 # a hashmap of page routes that are unrestricted. The only one that shouldn't

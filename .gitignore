@@ -59,3 +59,5 @@ src/otter_web/tmp/*/*.txt
 src/otter_wep/tmp/*
 .nicegui/*
 src/otter_web/client/sfd/*
+# CSVs written by the MCP get_photometry tool
+src/otter_web/tmp/mcp-*.csv
