@@ -132,7 +132,7 @@ def paper_request_form():
             say(result.error)
             return
         req = result.request
-        if not result.earlier:
+        if result.created:
             _count_request()
         # say why on the status page (a notification here is lost on navigation)
         seen = "earlier" if result.earlier else "ledger" if result.from_ledger else None
@@ -149,7 +149,16 @@ def paper_request_form():
 
 @ui.page(os.path.join(WEB_BASE_URL, "paper-request", "{request_id}"))
 async def paper_request_status(request_id: str, seen: str | None = None):
-    req = await run.io_bound(pr.get, request_id)
+    try:
+        req = await run.io_bound(pr.get, request_id)
+    except pr.LedgerUnavailable as e:
+        log.warning(f"Could not load paper request {request_id}: {e}")
+        with frame():
+            ui.label("Paper request").classes("text-h4")
+            ui.label(
+                "We could not load this request right now. Please try again in a few minutes."
+            ).classes("text-body1")
+        return
 
     with frame():
         if req is None:
@@ -195,7 +204,10 @@ async def paper_request_status(request_id: str, seen: str | None = None):
         shown = {"updated": req["updated"]}
 
         async def poll():
-            new = await run.io_bound(pr.get, request_id)
+            try:
+                new = await run.io_bound(pr.get, request_id)
+            except pr.LedgerUnavailable:
+                return  # try again at the next tick
             if new is not None and new["updated"] != shown["updated"]:
                 shown["updated"] = new["updated"]
                 show.refresh(new)
@@ -293,7 +305,12 @@ def paper_requests_admin(username: str | None = None):
         """)
 
     async def reload():
-        reqs = await run.io_bound(pr.list_requests)
+        try:
+            reqs = await run.io_bound(pr.list_requests)
+        except pr.LedgerUnavailable as e:
+            log.warning(f"Could not load paper requests: {e}")
+            pending_label.text = "Could not load paper requests from otterbot's ledger"
+            return
         todo = [row(r) for r in reqs if r["status"] == pr.PENDING_REVIEW]
         done = [row(r) for r in reqs if r["status"] != pr.PENDING_REVIEW][:50]
         pending.rows = todo
@@ -308,7 +325,7 @@ def paper_requests_admin(username: str | None = None):
         r = e.args
         try:
             await run.io_bound(pr.approve, r["id"], username)
-        except (KeyError, ValueError) as err:
+        except (KeyError, ValueError, pr.LedgerUnavailable) as err:
             ui.notify(f"Could not approve: {err}", type="warning")
         else:
             ui.notify(f"Approved: {r['title']}", type="positive")
@@ -331,7 +348,7 @@ def paper_requests_admin(username: str | None = None):
             return
         try:
             await run.io_bound(pr.decline, r["id"], result, username)
-        except (KeyError, ValueError) as err:
+        except (KeyError, ValueError, pr.LedgerUnavailable) as err:
             ui.notify(f"Could not decline: {err}", type="warning")
         else:
             ui.notify(f"Declined: {r['title']}")
