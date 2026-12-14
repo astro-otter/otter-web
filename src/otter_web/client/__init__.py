@@ -2,6 +2,7 @@ from .home import *
 from .transient_pages import *
 from .search import *
 from .upload import *
+from .paper_request_pages import *
 from .vetting import *
 from .citing import *
 from .api import *
