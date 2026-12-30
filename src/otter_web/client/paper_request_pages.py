@@ -106,11 +106,11 @@ def paper_request_form():
             placeholder="e.g. 10.3847/1538-4357/abc123 or https://arxiv.org/abs/2401.01234",
         )
         .props("clearable")
-        .classes("w-[36rem]")
+        .classes("w-full max-w-[36rem]")
     )
-    with ui.row().classes("items-start"):
-        name = ui.input("Your name*").classes("w-[17rem]")
-        email = ui.input("Your email address*").classes("w-[18rem]")
+    with ui.row().classes("items-start w-full max-w-[36rem]"):
+        name = ui.input("Your name*").classes("grow basis-[17rem] min-w-0")
+        email = ui.input("Your email address*").classes("grow basis-[18rem] min-w-0")
     with ui.row().classes("items-center"):
         ui.label("Are you an author of this paper?*").classes("text-body1")
         author = ui.radio({True: "Yes", False: "No"}).props("inline")
