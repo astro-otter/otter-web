@@ -52,11 +52,19 @@ def frame(drawer=None):
         dark.value = not is_dark
         app.storage.user["dark_mode"] = dark.value
 
+    navigation = (
+        ("Catalog", WEB_BASE_URL),
+        ("Search", os.path.join(WEB_BASE_URL, "search")),
+        ("Upload Data", os.path.join(WEB_BASE_URL, "upload")),
+        ("Citing Us", os.path.join(WEB_BASE_URL, "citing")),
+        ("API Documentation", "https://astro-otter.readthedocs.io"),
+        ("OTTER x Redback", os.path.join(WEB_BASE_URL, "redback_interactive")),
+    )
+
     with ui.header(elevated=False).classes("q-pa-none"):
         with ui.element("q-toolbar").classes("bg-primary text-white"):
-            # with ui.element("q-img"):
             with ui.element("q-toolbar-title").style(
-                f"width: {'246px' if drawer is not None else '150px'}; flex: none"
+                f"width: {'246px' if drawer is not None else '150px'}; flex: 0 1 auto"
             ):
                 ui.image(source="/static/logo.png").classes("text-white").style(
                     "width: 50px; margin:5px"
@@ -67,44 +75,36 @@ def frame(drawer=None):
 
             if drawer is not None:
                 ui.button(on_click=drawer.toggle).props(
-                    "flat round dense icon=menu"
-                ).classes("text-white q-mr-sm")
+                    'flat round dense icon=view_sidebar aria-label="Toggle sidebar"'
+                ).classes("text-white")
 
-                ui.separator().props("dark vertical inset").classes("q-mr-sm")
+                ui.separator().props("dark vertical inset").classes("q-mx-sm gt-sm")
 
-            with ui.button().props("flat").classes("text-white"):
-                ui.link("Catalog", WEB_BASE_URL).classes(replace="")
+            for label, target in navigation:
+                ui.button(label).props(f'flat href="{target}"').classes(
+                    "text-white gt-sm"
+                )
 
-            with ui.button().props("flat").classes("text-white"):
-                ui.link("Search", os.path.join(WEB_BASE_URL, "search")).classes(replace="")
-
-            with ui.button().props("flat").classes("text-white"):
-                ui.link("Upload Data", os.path.join(WEB_BASE_URL,"upload")).classes(replace="")
-
-            with ui.button().props("flat").classes("text-white"):
-                ui.link("Citing Us", os.path.join(WEB_BASE_URL, "citing")).classes(replace="")
-                
-            with ui.button().props("flat").classes("text-white"):
-                ui.link(
-                    "API Documentation", "https://astro-otter.readthedocs.io"
-                ).classes(replace="")
-    
-            with ui.button().props("flat").classes("text-white"):
-                ui.link("OTTER x Redback", os.path.join(WEB_BASE_URL, "redback_interactive")).classes(replace="")
-            
-                
             ui.element("q-space")
 
-            #with ui.button().props("flat").classes("text-white"):
-            #    ui.link("Log in", "/").classes(replace="")
+            with ui.button(icon="menu").props(
+                'flat round dense aria-label="Navigation"'
+            ).classes("text-white lt-md"):
+                with ui.menu().props("auto-close") as menu:
+                    for label, target in navigation:
+                        ui.link(label, target).classes(replace="block q-pa-md")
 
-            #with ui.button().props("flat").classes("text-white"):
-            #    ui.link("Register", "/").classes(replace="")
+                # The popup lives outside the toolbar. Close it when its
+                # trigger disappears on rotation to desktop width.
+                ui.element("q-resize-observer").props("debounce=0").on(
+                    "resize",
+                    js_handler=f"({{width}}) => {{ if (!width) getElement({menu.id}).hide() }}",
+                )
 
-            ui.separator().props("dark vertical inset").classes("q-mx-sm")
+            ui.separator().props("dark vertical inset").classes("q-mx-sm gt-sm")
 
             ui.button(on_click=_toggle_dark).props(
-                "flat round dense icon=dark_mode"
+                'flat round dense icon=dark_mode aria-label="Toggle dark mode"'
             ).classes("text-white")
 
     with ui.footer(fixed=False).classes(
